@@ -60,9 +60,9 @@ pub struct App {
     pub loading_issues: bool,
     pr_gen: u64,
     issue_gen: u64,
-    /// Rendered preview body, keyed by (url, updated_at, width).
     /// Where the preview pane was last drawn, for routing mouse scrolls.
     pub detail_area: Option<Rect>,
+    /// Rendered preview body, keyed by (url, updated_at, width).
     pub preview_cache: Option<((String, String, u16), Vec<ratatui::text::Line<'static>>)>,
     /// PRs with a merge currently in flight.
     pub merging: Vec<u64>,
@@ -77,8 +77,16 @@ pub struct App {
 
 impl App {
     pub fn new(repo: String) -> Self {
+        let mut app = Self::idle(repo);
+        app.refresh_prs();
+        app.refresh_issues();
+        app
+    }
+
+    /// An app with no requests in flight. Tests use this to avoid calling `gh`.
+    pub(crate) fn idle(repo: String) -> Self {
         let (tx, rx) = channel();
-        let mut app = App {
+        App {
             repo,
             tab: Tab::Prs,
             mode: Mode::Normal,
@@ -104,10 +112,7 @@ impl App {
             checkout: None,
             tx,
             rx,
-        };
-        app.refresh_prs();
-        app.refresh_issues();
-        app
+        }
     }
 
     // ---------- data loading ----------
@@ -497,5 +502,491 @@ fn clamp(state: &mut TableState, len: usize) {
         (None, _) => state.select(Some(0)),
         (Some(i), n) if i >= n => state.select(Some(n - 1)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use super::*;
+    use serde_json::{Value, json};
+
+    pub fn pr(number: u64, title: &str, extra: Value) -> PullRequest {
+        let mut v = json!({
+            "number": number,
+            "title": title,
+            "author": {"login": "alice"},
+            "state": "OPEN",
+            "headRefName": "feature",
+            "baseRefName": "main",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "url": format!("https://github.com/o/r/pull/{number}"),
+            "labels": [{"name": "Enhancement", "color": "a2eeef"}],
+            "additions": 10,
+            "deletions": 2,
+            "body": "Some **body** text",
+        });
+        if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
+            for (k, x) in extra {
+                v.insert(k.clone(), x.clone());
+            }
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    pub fn issue(number: u64, title: &str) -> Issue {
+        Issue {
+            number,
+            title: title.into(),
+            author: Some(github::Author {
+                login: "bob".into(),
+            }),
+            state: "OPEN".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            url: format!("https://github.com/o/r/issues/{number}"),
+            labels: vec![github::Label {
+                name: "bug".into(),
+                color: "d73a4a".into(),
+            }],
+            assignees: vec![],
+            comment_count: 0,
+            body: String::new(),
+        }
+    }
+
+    /// An app with three PRs and two issues loaded, nothing in flight.
+    pub fn app() -> App {
+        let mut app = App::idle("o/r".into());
+        app.handle_msg(Msg::Prs(
+            0,
+            Ok(vec![
+                pr(101, "Add widgets", json!({})),
+                pr(102, "Fix gadgets", json!({"author": {"login": "carol"}})),
+                pr(103, "Draft thing", json!({"isDraft": true})),
+            ]),
+        ));
+        app.handle_msg(Msg::Issues(
+            0,
+            Ok(vec![issue(201, "Crash on start"), issue(202, "Typo")]),
+        ));
+        app
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+    use anyhow::anyhow;
+    use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
+    use serde_json::json;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent {
+            code: KeyCode::Char(c),
+            modifiers: KeyModifiers::CONTROL,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    fn selected_pr(app: &App) -> u64 {
+        app.selected_pr().unwrap().number
+    }
+
+    #[test]
+    fn loads_and_selects_first_row() {
+        let app = app();
+        assert!(!app.loading_prs && !app.loading_issues);
+        assert_eq!(app.prs.len(), 3);
+        assert_eq!(selected_pr(&app), 101);
+        assert_eq!(app.selected_issue().unwrap().number, 201);
+    }
+
+    #[test]
+    fn stale_responses_are_ignored() {
+        let mut app = app();
+        app.handle_msg(Msg::Prs(99, Ok(vec![])));
+        app.handle_msg(Msg::Issues(99, Ok(vec![])));
+        assert_eq!(app.prs.len(), 3);
+        assert_eq!(app.issues.len(), 2);
+    }
+
+    #[test]
+    fn load_errors_set_status() {
+        let mut app = app();
+        app.handle_msg(Msg::Prs(0, Err(anyhow!("bad\nthing"))));
+        let st = app.status.as_ref().unwrap();
+        assert!(st.error);
+        assert_eq!(st.text, "Failed to load PRs: bad thing");
+        assert_eq!(app.prs.len(), 3, "existing data is kept");
+
+        app.handle_msg(Msg::Issues(0, Err(anyhow!("nope"))));
+        assert_eq!(app.status.unwrap().text, "Failed to load issues: nope");
+    }
+
+    #[test]
+    fn failed_merge_clears_in_flight_and_reports() {
+        let mut app = app();
+        app.merging = vec![101, 102];
+        app.handle_msg(Msg::Merged(
+            101,
+            MergeMethod::Squash,
+            Err(anyhow!("conflict")),
+        ));
+        assert_eq!(app.merging, vec![102]);
+        let st = app.status.unwrap();
+        assert!(st.error);
+        assert_eq!(st.text, "Merge of #101 failed: conflict");
+    }
+
+    #[test]
+    fn navigation_keys() {
+        let mut app = app();
+        press(&mut app, "j");
+        assert_eq!(selected_pr(&app), 102);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(selected_pr(&app), 103, "clamped at the bottom");
+        press(&mut app, "k");
+        assert_eq!(selected_pr(&app), 102);
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Up));
+        assert_eq!(selected_pr(&app), 101, "clamped at the top");
+        press(&mut app, "G");
+        assert_eq!(selected_pr(&app), 103);
+        press(&mut app, "g");
+        assert_eq!(selected_pr(&app), 101);
+        app.on_key(key(KeyCode::End));
+        assert_eq!(selected_pr(&app), 103);
+        app.on_key(key(KeyCode::Home));
+        assert_eq!(selected_pr(&app), 101);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(selected_pr(&app), 103);
+        app.on_key(key(KeyCode::PageUp));
+        assert_eq!(selected_pr(&app), 101);
+        app.on_key(ctrl('d'));
+        assert_eq!(selected_pr(&app), 103);
+        app.on_key(ctrl('u'));
+        assert_eq!(selected_pr(&app), 101);
+    }
+
+    #[test]
+    fn moving_resets_detail_scroll() {
+        let mut app = app();
+        press(&mut app, "JJJ");
+        assert_eq!(app.detail_scroll, 3);
+        press(&mut app, "K");
+        assert_eq!(app.detail_scroll, 2);
+        press(&mut app, "j");
+        assert_eq!(app.detail_scroll, 0);
+        press(&mut app, "K");
+        assert_eq!(app.detail_scroll, 0, "saturates at zero");
+    }
+
+    #[test]
+    fn moving_in_an_empty_list_clears_selection() {
+        let mut app = App::idle("o/r".into());
+        press(&mut app, "j");
+        assert_eq!(app.pr_table.selected(), None);
+        press(&mut app, "G");
+        assert_eq!(app.pr_table.selected(), None);
+    }
+
+    #[test]
+    fn tab_switching() {
+        let mut app = app();
+        for code in [
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Char('h'),
+            KeyCode::Char('l'),
+        ] {
+            let before = app.tab;
+            app.on_key(key(code));
+            assert_ne!(app.tab, before, "{code:?}");
+        }
+        press(&mut app, "2");
+        assert_eq!(app.tab, Tab::Issues);
+        press(&mut app, "j");
+        assert_eq!(app.selected_issue().unwrap().number, 202);
+        assert_eq!(selected_pr(&app), 101, "PR selection untouched");
+        press(&mut app, "1");
+        assert_eq!(app.tab, Tab::Prs);
+    }
+
+    #[test]
+    fn filter_mode() {
+        let mut app = app();
+        press(&mut app, "/");
+        assert!(matches!(app.mode, Mode::Filter));
+        press(&mut app, "gadg");
+        assert_eq!(app.filter, "gadg");
+        assert_eq!(app.visible_prs().len(), 1);
+        assert_eq!(selected_pr(&app), 102);
+        // 'q' is text while filtering, not quit
+        press(&mut app, "q");
+        assert!(!app.quit);
+        assert!(app.visible_prs().is_empty());
+        assert_eq!(app.selected_pr().map(|p| p.number), None);
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(selected_pr(&app), 102);
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.filter, "gadg", "filter kept after enter");
+
+        // Esc in normal mode with an active filter clears it rather than quitting
+        app.on_key(key(KeyCode::Esc));
+        assert!(app.filter.is_empty());
+        assert!(!app.quit);
+        assert_eq!(app.visible_prs().len(), 3);
+
+        // Esc in filter mode clears and leaves
+        press(&mut app, "/x");
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.filter.is_empty());
+
+        // Up/Down leave filter mode too; other keys are ignored
+        press(&mut app, "/");
+        app.on_key(key(KeyCode::F(1)));
+        assert!(matches!(app.mode, Mode::Filter));
+        app.on_key(key(KeyCode::Down));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn filter_matches_number_author_and_label() {
+        let mut app = app();
+        let visible = |app: &App| {
+            app.visible_prs()
+                .iter()
+                .map(|p| p.number)
+                .collect::<Vec<_>>()
+        };
+        app.filter = "#102".into();
+        assert_eq!(visible(&app), vec![102]);
+        app.filter = "10".into();
+        assert_eq!(visible(&app), vec![101, 102, 103]);
+        app.filter = "CAROL".into();
+        assert_eq!(visible(&app), vec![102]);
+        app.filter = "enhance".into();
+        assert_eq!(visible(&app), vec![101, 102, 103]);
+        app.filter = "crash".into();
+        assert!(visible(&app).is_empty());
+        assert_eq!(app.visible_issues().len(), 1);
+    }
+
+    #[test]
+    fn selection_clamps_when_list_shrinks() {
+        let mut app = app();
+        press(&mut app, "G");
+        app.handle_msg(Msg::Prs(0, Ok(vec![pr(1, "only", json!({}))])));
+        assert_eq!(selected_pr(&app), 1);
+        app.handle_msg(Msg::Prs(0, Ok(vec![])));
+        assert_eq!(app.pr_table.selected(), None);
+    }
+
+    #[test]
+    fn help_mode_closes_on_any_key() {
+        let mut app = app();
+        press(&mut app, "?");
+        assert!(matches!(app.mode, Mode::Help));
+        press(&mut app, "q");
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(!app.quit, "the closing key is swallowed");
+    }
+
+    #[test]
+    fn quit_keys() {
+        for k in [key(KeyCode::Char('q')), key(KeyCode::Esc), ctrl('c')] {
+            let mut app = app();
+            app.on_key(k);
+            assert!(app.quit, "{k:?}");
+        }
+        // ctrl-c quits from any mode
+        let mut app = app();
+        press(&mut app, "/");
+        app.on_key(ctrl('c'));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn toggle_preview() {
+        let mut app = app();
+        press(&mut app, "p");
+        assert!(!app.show_detail);
+        app.on_key(key(KeyCode::Enter));
+        assert!(app.show_detail);
+    }
+
+    #[test]
+    fn merge_confirmation_flow() {
+        let mut app = app();
+        press(&mut app, "m");
+        match &app.mode {
+            Mode::ConfirmMerge {
+                number,
+                title,
+                warning,
+            } => {
+                assert_eq!(*number, 101);
+                assert_eq!(title, "Add widgets");
+                assert_eq!(*warning, None);
+            }
+            _ => panic!("expected merge confirmation"),
+        }
+        // unrelated keys keep the dialog open
+        press(&mut app, "x");
+        assert!(matches!(app.mode, Mode::ConfirmMerge { .. }));
+        app.mode = Mode::Normal;
+        for k in [
+            key(KeyCode::Esc),
+            key(KeyCode::Char('n')),
+            key(KeyCode::Char('q')),
+        ] {
+            press(&mut app, "m");
+            assert!(matches!(app.mode, Mode::ConfirmMerge { .. }));
+            app.on_key(k);
+            assert!(matches!(app.mode, Mode::Normal), "{k:?}");
+            assert!(!app.quit);
+        }
+        assert!(app.merging.is_empty());
+    }
+
+    fn merge_warning(app: &mut App) -> Option<String> {
+        app.on_key(key(KeyCode::Char('m')));
+        let w = match &app.mode {
+            Mode::ConfirmMerge { warning, .. } => warning.clone(),
+            _ => panic!("expected merge confirmation"),
+        };
+        app.mode = Mode::Normal;
+        w
+    }
+
+    #[test]
+    fn merge_warnings() {
+        let mut app = app();
+        press(&mut app, "G");
+        assert_eq!(
+            merge_warning(&mut app).as_deref(),
+            Some("This PR is a draft.")
+        );
+
+        let conflicting = pr(1, "c", json!({"mergeable": "CONFLICTING"}));
+        let failing = pr(
+            2,
+            "f",
+            json!({"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]}),
+        );
+        app.handle_msg(Msg::Prs(0, Ok(vec![conflicting, failing])));
+        press(&mut app, "g");
+        assert_eq!(
+            merge_warning(&mut app).as_deref(),
+            Some("This PR has merge conflicts.")
+        );
+        press(&mut app, "j");
+        assert_eq!(
+            merge_warning(&mut app).as_deref(),
+            Some("Some checks are failing.")
+        );
+    }
+
+    #[test]
+    fn merge_refusals() {
+        let mut app = app();
+        app.merging.push(101);
+        press(&mut app, "m");
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(
+            app.status.take().unwrap().text,
+            "PR #101 is already being merged"
+        );
+
+        app.handle_msg(Msg::Prs(
+            0,
+            Ok(vec![pr(5, "old", json!({"state": "MERGED"}))]),
+        ));
+        press(&mut app, "m");
+        assert_eq!(app.status.take().unwrap().text, "PR #5 is merged");
+
+        press(&mut app, "2m");
+        assert_eq!(
+            app.status.take().unwrap().text,
+            "Merging only applies to pull requests"
+        );
+
+        // nothing selected: nothing happens
+        let mut empty = App::idle("o/r".into());
+        press(&mut empty, "m");
+        assert!(matches!(empty.mode, Mode::Normal));
+        assert!(empty.status.is_none());
+    }
+
+    #[test]
+    fn checkout() {
+        let mut app = app();
+        press(&mut app, "jb");
+        assert_eq!(app.checkout, Some(102));
+        assert!(app.quit);
+
+        let mut app = super::fixtures::app();
+        press(&mut app, "2b");
+        assert_eq!(app.checkout, None);
+        assert!(!app.quit);
+        assert_eq!(
+            app.status.unwrap().text,
+            "Checkout only applies to pull requests"
+        );
+    }
+
+    #[test]
+    fn mouse_scrolls_list_or_preview() {
+        let mut app = app();
+        app.detail_area = Some(Rect::new(50, 0, 50, 20));
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
+        assert_eq!(selected_pr(&app), 102);
+        app.on_mouse(mouse(MouseEventKind::ScrollUp, 10, 5));
+        assert_eq!(selected_pr(&app), 101);
+
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 60, 5));
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 60, 5));
+        assert_eq!(app.detail_scroll, 6);
+        app.on_mouse(mouse(MouseEventKind::ScrollUp, 60, 5));
+        assert_eq!(app.detail_scroll, 3);
+        assert_eq!(selected_pr(&app), 101);
+
+        app.on_mouse(mouse(MouseEventKind::ScrollRight, 10, 5));
+        app.on_mouse(mouse(
+            MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+            10,
+            5,
+        ));
+        assert_eq!(selected_pr(&app), 101);
+
+        // ignored outside normal mode
+        app.mode = Mode::Help;
+        app.on_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
+        assert_eq!(selected_pr(&app), 101);
     }
 }

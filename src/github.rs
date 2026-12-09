@@ -281,6 +281,39 @@ fn issue_query(states: &str) -> String {
     )
 }
 
+/// Parse one page of the issues GraphQL response, returning the issues and the
+/// cursor for the next page (if there is one).
+fn parse_issue_page(out: &str) -> Result<(Vec<Issue>, Option<String>)> {
+    let v: Value = serde_json::from_str(out).context("parsing GraphQL response")?;
+    if let Some(errs) = v.get("errors") {
+        bail!("GraphQL error: {errs}");
+    }
+    let page: IssuePage = serde_json::from_value(v["data"]["repository"]["issues"].clone())
+        .context("parsing issues from GraphQL response")?;
+    let issues = page
+        .nodes
+        .into_iter()
+        .map(|n| Issue {
+            number: n.number,
+            title: n.title,
+            author: n.author,
+            state: n.state,
+            updated_at: n.updated_at,
+            url: n.url,
+            labels: n.labels.nodes,
+            assignees: n.assignees.nodes,
+            comment_count: n.comments.total_count,
+            body: n.body,
+        })
+        .collect();
+    let next = if page.page_info.has_next_page {
+        page.page_info.end_cursor
+    } else {
+        None
+    };
+    Ok((issues, next))
+}
+
 pub fn list_issues(repo: &str, state: &str) -> Result<Vec<Issue>> {
     let (owner, name) = repo
         .split_once('/')
@@ -308,29 +341,12 @@ pub fn list_issues(repo: &str, state: &str) -> Result<Vec<Issue>> {
         if let Some(a) = &after {
             cmd.args(["-f", &format!("after={a}")]);
         }
-        let out = run(&mut cmd)?;
-        let v: Value = serde_json::from_str(&out).context("parsing GraphQL response")?;
-        if let Some(errs) = v.get("errors") {
-            bail!("GraphQL error: {errs}");
+        let (page, next) = parse_issue_page(&run(&mut cmd)?)?;
+        issues.extend(page);
+        match next {
+            Some(cursor) => after = Some(cursor),
+            None => break,
         }
-        let page: IssuePage = serde_json::from_value(v["data"]["repository"]["issues"].clone())
-            .context("parsing issues from GraphQL response")?;
-        issues.extend(page.nodes.into_iter().map(|n| Issue {
-            number: n.number,
-            title: n.title,
-            author: n.author,
-            state: n.state,
-            updated_at: n.updated_at,
-            url: n.url,
-            labels: n.labels.nodes,
-            assignees: n.assignees.nodes,
-            comment_count: n.comments.total_count,
-            body: n.body,
-        }));
-        if !page.page_info.has_next_page {
-            break;
-        }
-        after = page.page_info.end_cursor;
     }
     issues.truncate(limit);
     Ok(issues)
@@ -363,5 +379,185 @@ mod tests {
             assert_eq!(parse_github_url(u).as_deref(), Some("owner/repo"), "{u}");
         }
         assert_eq!(parse_github_url("git@gitlab.com:owner/repo.git"), None);
+    }
+
+    fn pr_with_rollup(rollup: Option<Value>) -> PullRequest {
+        let mut v = serde_json::json!({
+            "number": 1,
+            "title": "t",
+            "state": "OPEN",
+            "updatedAt": "2026-01-01T00:00:00Z",
+            "url": "https://github.com/o/r/pull/1",
+        });
+        if let Some(r) = rollup {
+            v["statusCheckRollup"] = r;
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn parses_more_remote_url_shapes() {
+        assert_eq!(
+            parse_github_url("  ssh://git@github.com:owner/repo.git\n").as_deref(),
+            Some("owner/repo")
+        );
+        assert_eq!(
+            parse_github_url("https://github.com/owner/repo/tree/main").as_deref(),
+            Some("owner/repo")
+        );
+        assert_eq!(parse_github_url("https://github.com/owner"), None);
+        assert_eq!(parse_github_url("https://github.com//repo"), None);
+        assert_eq!(parse_github_url(""), None);
+    }
+
+    #[test]
+    fn pr_deserialises_with_defaults() {
+        let pr = pr_with_rollup(None);
+        assert_eq!(pr.number, 1);
+        assert!(!pr.is_draft);
+        assert!(pr.author.is_none());
+        assert!(pr.labels.is_empty());
+        assert_eq!((pr.additions, pr.deletions), (0, 0));
+        assert_eq!(pr.body, "");
+    }
+
+    #[test]
+    fn author_login_falls_back_to_ghost() {
+        assert_eq!(author_login(&None), "ghost");
+        let a = Some(Author {
+            login: "octocat".into(),
+        });
+        assert_eq!(author_login(&a), "octocat");
+    }
+
+    #[test]
+    fn checks_rollup_summary() {
+        use serde_json::json;
+        let cases = [
+            (None, Checks::None),
+            (Some(json!([])), Checks::None),
+            (
+                Some(json!([{"status": "COMPLETED", "conclusion": "SUCCESS"}])),
+                Checks::Passing,
+            ),
+            (
+                Some(
+                    json!([{"status": "COMPLETED", "conclusion": "SKIPPED"}, {"state": "SUCCESS"}]),
+                ),
+                Checks::Passing,
+            ),
+            (
+                Some(json!([{"status": "IN_PROGRESS", "conclusion": null}])),
+                Checks::Pending,
+            ),
+            (Some(json!([{"state": "PENDING"}])), Checks::Pending),
+            (Some(json!([{"state": "EXPECTED"}])), Checks::Pending),
+            (Some(json!([{}])), Checks::Pending),
+            (
+                Some(
+                    json!([{"status": "IN_PROGRESS"}, {"status": "COMPLETED", "conclusion": "FAILURE"}]),
+                ),
+                Checks::Failing,
+            ),
+            (Some(json!([{"state": "ERROR"}])), Checks::Failing),
+            (
+                Some(json!([{"status": "COMPLETED", "conclusion": "TIMED_OUT"}])),
+                Checks::Failing,
+            ),
+            (
+                Some(json!([{"status": "COMPLETED", "conclusion": "CANCELLED"}])),
+                Checks::Failing,
+            ),
+            (
+                Some(json!([{"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}])),
+                Checks::Failing,
+            ),
+            (
+                Some(json!([{"status": "COMPLETED", "conclusion": "STARTUP_FAILURE"}])),
+                Checks::Failing,
+            ),
+        ];
+        for (rollup, want) in cases {
+            let desc = format!("{rollup:?}");
+            assert_eq!(pr_with_rollup(rollup).checks(), want, "{desc}");
+        }
+    }
+
+    #[test]
+    fn merge_method_flags_and_verbs() {
+        assert_eq!(MergeMethod::Merge.flag(), "--merge");
+        assert_eq!(MergeMethod::Squash.flag(), "--squash");
+        assert_eq!(MergeMethod::Rebase.flag(), "--rebase");
+        assert_eq!(MergeMethod::Merge.verb(), "Merged");
+        assert_eq!(MergeMethod::Squash.verb(), "Squash-merged");
+        assert_eq!(MergeMethod::Rebase.verb(), "Rebase-merged");
+    }
+
+    #[test]
+    fn issue_query_includes_states() {
+        let q = issue_query("OPEN, CLOSED");
+        assert!(q.contains("states: [OPEN, CLOSED]"), "{q}");
+        assert!(q.contains("pageInfo { hasNextPage endCursor }"));
+    }
+
+    fn issue_page(has_next: bool, cursor: Option<&str>) -> String {
+        serde_json::json!({
+            "data": {"repository": {"issues": {
+                "nodes": [{
+                    "number": 7,
+                    "title": "Bug",
+                    "author": {"login": "alice"},
+                    "state": "OPEN",
+                    "updatedAt": "2026-01-01T00:00:00Z",
+                    "url": "https://github.com/o/r/issues/7",
+                    "labels": {"nodes": [{"name": "bug", "color": "d73a4a"}]},
+                    "assignees": {"nodes": [{"login": "bob"}]},
+                    "comments": {"totalCount": 3}
+                }],
+                "pageInfo": {"hasNextPage": has_next, "endCursor": cursor}
+            }}}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn parses_issue_page() {
+        let (issues, next) = parse_issue_page(&issue_page(false, Some("abc"))).unwrap();
+        assert_eq!(next, None);
+        assert_eq!(issues.len(), 1);
+        let i = &issues[0];
+        assert_eq!(i.number, 7);
+        assert_eq!(author_login(&i.author), "alice");
+        assert_eq!(i.labels[0].name, "bug");
+        assert_eq!(i.labels[0].color, "d73a4a");
+        assert_eq!(i.assignees[0].login, "bob");
+        assert_eq!(i.comment_count, 3);
+        assert_eq!(i.body, "");
+
+        let (_, next) = parse_issue_page(&issue_page(true, Some("abc"))).unwrap();
+        assert_eq!(next.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn issue_page_errors() {
+        let err = parse_issue_page(r#"{"errors": [{"message": "nope"}]}"#).unwrap_err();
+        assert!(err.to_string().contains("GraphQL error"), "{err}");
+        assert!(parse_issue_page("not json").is_err());
+        assert!(parse_issue_page(r#"{"data": {"repository": null}}"#).is_err());
+    }
+
+    #[test]
+    fn run_reports_stdout_and_stderr() {
+        let out = run(Command::new("sh").args(["-c", "echo hi"])).unwrap();
+        assert_eq!(out, "hi\n");
+        let err = run(Command::new("sh").args(["-c", "echo boom >&2; exit 1"])).unwrap_err();
+        assert_eq!(err.to_string(), "boom");
+        assert!(run(&mut Command::new("/nonexistent/binary")).is_err());
+    }
+
+    #[test]
+    fn list_issues_rejects_bad_repo() {
+        let err = list_issues("no-slash", "open").unwrap_err();
+        assert!(err.to_string().contains("owner/name"), "{err}");
     }
 }

@@ -858,3 +858,332 @@ fn draw_help(f: &mut Frame) {
         area,
     );
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::fixtures;
+    use crate::app::{Msg, Status};
+    use chrono::Duration;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+    use std::time::Instant;
+
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, app)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn press(app: &mut App, keys: &str) {
+        for c in keys.chars() {
+            app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+    }
+
+    fn ts(ago: Duration) -> String {
+        (Utc::now() - ago).to_rfc3339()
+    }
+
+    #[test]
+    fn ago_buckets() {
+        assert_eq!(ago("garbage"), "?");
+        assert_eq!(ago(&ts(Duration::seconds(5))), "now");
+        assert_eq!(ago(&ts(-Duration::hours(1))), "now", "future clamps to now");
+        assert_eq!(ago(&ts(Duration::minutes(5))), "5m");
+        assert_eq!(ago(&ts(Duration::hours(3))), "3h");
+        assert_eq!(ago(&ts(Duration::days(2))), "2d");
+        assert_eq!(ago(&ts(Duration::days(65))), "2mo");
+        assert_eq!(ago(&ts(Duration::days(800))), "2y");
+    }
+
+    #[test]
+    fn hex_colours_and_luminance() {
+        assert_eq!(hex_color("#ff8000"), Some(Color::Rgb(255, 128, 0)));
+        assert_eq!(hex_color("00ff00"), Some(Color::Rgb(0, 255, 0)));
+        assert_eq!(hex_color("fff"), None);
+        assert_eq!(hex_color("zzzzzz"), None);
+        assert_eq!(hex_color("é1234"), None);
+        assert_eq!(luminance(Color::Rgb(255, 255, 255)), 1.0);
+        assert_eq!(luminance(Color::Rgb(0, 0, 0)), 0.0);
+        assert_eq!(luminance(Color::Red), 0.0);
+    }
+
+    #[test]
+    fn label_text_contrast() {
+        let labels = [
+            Label {
+                name: "good first issue".into(),
+                color: "ffffff".into(),
+            },
+            Label {
+                name: "dark".into(),
+                color: "000000".into(),
+            },
+            Label {
+                name: "nocolour".into(),
+                color: String::new(),
+            },
+        ];
+        let spans = label_spans(&labels);
+        assert_eq!(spans.len(), 6);
+        assert_eq!(spans[0].content, "\u{a0}good\u{a0}first\u{a0}issue\u{a0}");
+        assert_eq!(spans[0].style.fg, Some(BASE));
+        assert_eq!(spans[2].style.fg, Some(Color::White));
+        assert_eq!(spans[4].style.bg, Some(OVERLAY));
+    }
+
+    #[test]
+    fn state_and_status_labels() {
+        let p = |extra| fixtures::pr(1, "t", extra);
+        assert_eq!(pr_state(&p(json!({}))).0, "● open");
+        assert_eq!(pr_state(&p(json!({"isDraft": true}))).0, "○ draft");
+        assert_eq!(pr_state(&p(json!({"state": "MERGED"}))).0, "◆ merged");
+        assert_eq!(pr_state(&p(json!({"state": "CLOSED"}))).0, "✕ closed");
+
+        let mut is = fixtures::issue(1, "t");
+        assert_eq!(issue_state(&is).0, "● open");
+        is.state = "CLOSED".into();
+        assert_eq!(issue_state(&is).0, "✓ closed");
+
+        assert_eq!(checks_span(Checks::Passing, true).content, "✓ passing");
+        assert_eq!(checks_span(Checks::Failing, false).content, "✗");
+        assert_eq!(checks_span(Checks::Pending, true).content, "● pending");
+        assert_eq!(checks_span(Checks::None, true).content, "· none");
+
+        assert_eq!(review_span(Some("APPROVED"), true).content, "approved");
+        assert_eq!(
+            review_span(Some("CHANGES_REQUESTED"), true).content,
+            "changes requested"
+        );
+        assert_eq!(
+            review_span(Some("CHANGES_REQUESTED"), false).content,
+            "changes"
+        );
+        assert_eq!(
+            review_span(Some("REVIEW_REQUIRED"), true).content,
+            "review required"
+        );
+        assert_eq!(review_span(None, false).content, "—");
+    }
+
+    #[test]
+    fn popup_is_centred_and_clamped() {
+        let area = Rect::new(0, 0, 100, 40);
+        assert_eq!(popup_area(area, 60, 10), Rect::new(20, 15, 60, 10));
+        assert_eq!(popup_area(Rect::new(0, 0, 40, 40), 60, 10).width, 40);
+    }
+
+    #[test]
+    fn renders_wide_pr_list_with_side_preview() {
+        let mut app = fixtures::app();
+        app.prs[0].mergeable = Some("CONFLICTING".into());
+        let out = render(&mut app, 200, 40);
+        for want in [
+            "git-workbench",
+            " o/r ",
+            "Pull Requests",
+            "#101",
+            "Add widgets",
+            "conflict",
+            "alice",
+            "carol",
+            "○ draft",
+            "Review",
+            "+10 -2",
+            "Preview",
+            "feature → main",
+            "✗ has conflicts",
+            "Enhancement",
+            "Some body text",
+            "m  merge",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        let detail = app.detail_area.expect("side-by-side preview");
+        assert_eq!(detail.y, 4);
+        assert!(detail.x > 0);
+    }
+
+    #[test]
+    fn renders_narrow_issue_list_with_stacked_preview() {
+        let mut app = fixtures::app();
+        app.issues[0].comment_count = 4;
+        app.issues[0].assignees = vec![
+            crate::github::Author {
+                login: "dan".into(),
+            },
+            crate::github::Author {
+                login: "eve".into(),
+            },
+        ];
+        press(&mut app, "2");
+        let out = render(&mut app, 80, 40);
+        for want in [
+            "Issues",
+            "#201",
+            "Crash on start",
+            "Cmts",
+            "dan, eve",
+            "No description provided.",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        let header = out.lines().find(|l| l.contains("Cmts")).unwrap();
+        assert!(
+            !header.contains("Assignees"),
+            "no assignee column when narrow"
+        );
+        let detail = app.detail_area.expect("stacked preview");
+        assert_eq!(detail.x, 0);
+    }
+
+    #[test]
+    fn wide_issue_list_shows_labels_and_assignees() {
+        let mut app = fixtures::app();
+        press(&mut app, "2j");
+        let out = render(&mut app, 260, 30);
+        assert!(out.contains("Assignees"), "{out}");
+        assert!(
+            out.contains("\u{a0}bug\u{a0}") || out.contains(" bug "),
+            "{out}"
+        );
+        assert!(out.contains("none"), "no assignees placeholder\n{out}");
+    }
+
+    #[test]
+    fn preview_hidden_when_small_or_toggled_off() {
+        let mut app = fixtures::app();
+        render(&mut app, 80, 20);
+        assert_eq!(app.detail_area, None);
+
+        let mut app = fixtures::app();
+        press(&mut app, "p");
+        render(&mut app, 200, 40);
+        assert_eq!(app.detail_area, None);
+    }
+
+    #[test]
+    fn empty_and_loading_states() {
+        let mut app = App::idle("o/r".into());
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("No pull requests"), "{out}");
+        assert!(out.contains("Nothing selected"), "{out}");
+
+        press(&mut app, "2");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("No issues"), "{out}");
+
+        app.loading_issues = true;
+        app.merging = vec![7, 8];
+        let out = render(&mut app, 120, 30);
+        assert!(!out.contains("No issues"), "{out}");
+        assert!(out.contains("loading"), "{out}");
+        assert!(out.contains("merging #7 #8"), "{out}");
+    }
+
+    #[test]
+    fn filter_shows_counts_and_prompt() {
+        let mut app = fixtures::app();
+        press(&mut app, "/gadg");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("gadg█"), "{out}");
+        assert!(out.contains(" 1/3 "), "{out}");
+        assert!(out.contains("enter  done"), "{out}");
+
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains(" gadg "), "{out}");
+        assert!(!out.contains('█'), "{out}");
+    }
+
+    #[test]
+    fn status_message_replaces_footer_until_it_expires() {
+        let mut app = fixtures::app();
+        app.status = Some(Status {
+            text: "Merged PR #1".into(),
+            error: false,
+            at: Instant::now(),
+        });
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("✓  Merged PR #1"), "{out}");
+        assert!(!out.contains("q  quit"), "{out}");
+
+        app.handle_msg(Msg::Prs(0, Err(anyhow::anyhow!("boom"))));
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("✗  Failed to load PRs: boom"), "{out}");
+
+        app.status.as_mut().unwrap().at = Instant::now() - std::time::Duration::from_secs(10);
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("q  quit"), "{out}");
+    }
+
+    #[test]
+    fn merge_popup() {
+        let mut app = fixtures::app();
+        press(&mut app, "m");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("Merge pull request?"), "{out}");
+        assert!(out.contains("#101 Add widgets"), "{out}");
+        assert!(!out.contains('⚠'), "{out}");
+
+        app.mode = crate::app::Mode::Normal;
+        press(&mut app, "Gm");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("⚠  This PR is a draft."), "{out}");
+    }
+
+    #[test]
+    fn help_popup() {
+        let mut app = fixtures::app();
+        press(&mut app, "?");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains(" Keys "), "{out}");
+        assert!(
+            out.contains("Check out PR branch locally and quit"),
+            "{out}"
+        );
+        assert!(out.contains("any key to close"), "{out}");
+    }
+
+    #[test]
+    fn preview_scroll_is_clamped_and_cached() {
+        let mut app = fixtures::app();
+        app.prs[0].body = (1..=80).map(|i| format!("line {i}\n\n")).collect();
+        app.detail_scroll = 1000;
+        let out = render(&mut app, 200, 30);
+        assert!(app.detail_scroll < 1000 && app.detail_scroll > 0);
+        assert!(out.contains("line 80"), "scrolled to the end\n{out}");
+
+        let key = app.preview_cache.as_ref().unwrap().0.clone();
+        assert_eq!(key.0, "https://github.com/o/r/pull/101");
+        // re-render hits the cache even if the body changes underneath it
+        app.prs[0].body = "changed".into();
+        let out = render(&mut app, 200, 30);
+        assert!(!out.contains("changed"), "{out}");
+        // a different width re-renders
+        let out = render(&mut app, 210, 30);
+        assert!(out.contains("changed"), "{out}");
+    }
+
+    #[test]
+    fn long_lists_get_a_scrollbar() {
+        let mut app = App::idle("o/r".into());
+        let prs = (1..=50)
+            .map(|n| fixtures::pr(n, &format!("PR {n}"), json!({})))
+            .collect();
+        app.handle_msg(Msg::Prs(0, Ok(prs)));
+        press(&mut app, "p");
+        let out = render(&mut app, 100, 20);
+        assert!(
+            out.contains('█') || out.contains('║') || out.contains('┃'),
+            "{out}"
+        );
+    }
+}

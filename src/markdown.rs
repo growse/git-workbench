@@ -390,11 +390,8 @@ impl Renderer {
                 };
                 self.cur.push(Span::styled(sym, Style::new().fg(c)));
             }
-            Event::FootnoteReference(r) => {
-                self.cur
-                    .push(Span::styled(format!("[{r}]"), Style::new().fg(OVERLAY)));
-            }
-            Event::InlineMath(t) | Event::DisplayMath(t) => self.text(&t),
+            // Footnotes and maths aren't enabled in the parser options.
+            Event::FootnoteReference(_) | Event::InlineMath(_) | Event::DisplayMath(_) => {}
         }
     }
 
@@ -649,15 +646,13 @@ impl Renderer {
                 widths[c] = widths[c].max(spans_width(cell));
             }
         }
-        // Shrink the widest columns until the table fits.
+        // Shrink the widest columns until the table fits. The budget is at
+        // least 3 per column, so the widest column never drops below 3.
         let overhead = 3 * ncols + 1;
         let budget = avail.saturating_sub(overhead).max(ncols * 3);
         while widths.iter().sum::<usize>() > budget {
-            let (i, &w) = widths.iter().enumerate().max_by_key(|(_, w)| **w).unwrap();
-            if w <= 3 {
-                break;
-            }
-            widths[i] = w - 1;
+            let (i, _) = widths.iter().enumerate().max_by_key(|(_, w)| **w).unwrap();
+            widths[i] -= 1;
         }
 
         let border = Style::new().fg(OVERLAY);
@@ -796,5 +791,269 @@ mod tests {
             40,
         ));
         assert_eq!(out, vec!["• one", "• two", "  1. nested"]);
+    }
+
+    fn joined(md: &str, width: u16) -> String {
+        plain(&render(md, width)).join("\n")
+    }
+
+    #[test]
+    fn headings_get_rules() {
+        let out = plain(&render(
+            "# One\n\n## Two\n\n### Three\n\n#### Four\n\nbody",
+            20,
+        ));
+        assert_eq!(
+            out,
+            vec![
+                "One",
+                &"━".repeat(20),
+                "",
+                "Two",
+                &"─".repeat(20),
+                "",
+                "Three",
+                "",
+                "Four",
+                "",
+                "body",
+            ]
+        );
+    }
+
+    #[test]
+    fn block_quotes_and_alerts() {
+        let out = plain(&render("> quoted\n> text\n\nafter", 40));
+        assert_eq!(out, vec!["▎ quoted text", "", "after"]);
+
+        for (kind, title) in [
+            ("NOTE", "ⓘ Note"),
+            ("TIP", "✦ Tip"),
+            ("IMPORTANT", "❢ Important"),
+            ("WARNING", "⚠ Warning"),
+            ("CAUTION", "⊘ Caution"),
+        ] {
+            let out = plain(&render(&format!("> [!{kind}]\n> careful\n"), 40));
+            assert_eq!(
+                out,
+                vec![format!("▎ {title}"), "▎ careful".into()],
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn code_blocks() {
+        let out = plain(&render("```rust,ignore\nfn main() {}\n```\n", 20));
+        assert_eq!(
+            out,
+            vec![
+                format!(" rust {}", " ".repeat(14)),
+                format!(" fn main() {{}}{}", " ".repeat(7)),
+            ]
+        );
+        // an unlabelled header strip is trimmed as leading blank space; the
+        // footer strip doubles as the gap before the next block
+        let out = plain(&render("```\nx\n```\n\nafter", 20));
+        assert_eq!(
+            out,
+            vec![
+                format!(" x{}", " ".repeat(18)),
+                " ".repeat(20),
+                "after".into()
+            ]
+        );
+        // indented code has no language label; long lines hard-wrap
+        let out = plain(&render("    abcdefghijklmnopqrstuvwxyz\n", 12));
+        assert_eq!(out, vec![" abcdefghij ", " klmnopqrst ", " uvwxyz     "]);
+    }
+
+    #[test]
+    fn inline_styles() {
+        let lines = render("*em* **strong** ~~gone~~ `code` [link](https://x.y)", 80);
+        assert_eq!(plain(&lines), vec!["em strong gone code link"]);
+        let style_of = |text: &str| {
+            lines[0]
+                .spans
+                .iter()
+                .find(|s| s.content == text)
+                .unwrap_or_else(|| panic!("no span {text:?} in {lines:?}"))
+                .style
+        };
+        assert!(style_of("em").add_modifier.contains(Modifier::ITALIC));
+        assert!(style_of("strong").add_modifier.contains(Modifier::BOLD));
+        assert!(
+            style_of("gone")
+                .add_modifier
+                .contains(Modifier::CROSSED_OUT)
+        );
+        assert_eq!(style_of("code").bg, Some(MANTLE));
+        assert!(style_of("link").add_modifier.contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn mentions_and_issue_refs_are_highlighted() {
+        let lines = render(
+            "Thanks @octo-cat, fixes #42 not a#1 or owner/repo#3 or #x",
+            80,
+        );
+        let refs: Vec<_> = lines[0]
+            .spans
+            .iter()
+            .filter(|s| s.style.add_modifier.contains(Modifier::BOLD))
+            .map(|s| (s.content.to_string(), s.style.fg))
+            .collect();
+        assert_eq!(
+            refs,
+            vec![
+                ("@octo-cat".to_string(), Some(PEACH)),
+                ("#42".to_string(), Some(ACCENT)),
+            ]
+        );
+        // headings and links are left alone
+        let lines = render("# About #42\n\n[@me](https://x.y)", 80);
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.spans.iter().all(|s| s.content != "#42"))
+        );
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.spans.iter().all(|s| s.style.fg != Some(PEACH)))
+        );
+    }
+
+    #[test]
+    fn task_lists_ordered_lists_and_rules() {
+        let out = plain(&render(
+            "- [x] done\n- [ ] todo\n\n---\n\n3. three\n4. four\n   - deep\n     - deeper\n",
+            30,
+        ));
+        assert_eq!(
+            out,
+            vec![
+                "• ☑ done",
+                "• ☐ todo",
+                "",
+                &"─".repeat(30),
+                "",
+                "3. three",
+                "4. four",
+                "   ◦ deep",
+                "     ▪ deeper",
+            ]
+        );
+    }
+
+    #[test]
+    fn list_items_wrap_under_their_bullet() {
+        let out = plain(&render("- alpha beta gamma delta\n", 14));
+        assert_eq!(out, vec!["• alpha beta", "  gamma delta"]);
+    }
+
+    #[test]
+    fn code_and_quotes_inside_lists() {
+        let out = plain(&render("- item\n\n  ```\n  x\n  ```\n- > q\n", 20));
+        assert_eq!(out[0], "• item");
+        assert!(
+            out[1].starts_with("  ") && out[1].trim().is_empty(),
+            "{out:?}"
+        );
+        assert_eq!(out[2].trim_end(), "   x");
+        assert!(out.contains(&"• ▎ q".to_string()), "{out:?}");
+    }
+
+    #[test]
+    fn images() {
+        assert_eq!(
+            joined("![alt text](https://x.y/a.png)", 40),
+            "[image: alt text]"
+        );
+        assert_eq!(joined("<img src=\"a.png\"> after", 40), "[image] after");
+    }
+
+    #[test]
+    fn html_is_stripped_and_entities_decoded() {
+        assert_eq!(
+            joined(
+                "<details><summary>More</summary>\n\nHidden &amp; shown\n\n</details>",
+                40
+            ),
+            "More\n\nHidden & shown"
+        );
+        assert_eq!(joined("a<br>b<br/>c", 40), "a\nb\nc");
+        assert_eq!(
+            joined("<p>&lt;tag&gt; &quot;q&quot; &#39;s&#39;&nbsp;x</p>", 40),
+            "<tag> \"q\" 's' x"
+        );
+        assert_eq!(joined("before <!-- inline --> after", 40), "before  after");
+        // not valid HTML, so pulldown-cmark leaves it as text
+        assert_eq!(joined("text <unclosed", 40), "text <unclosed");
+    }
+
+    #[test]
+    fn html_comment_spanning_blocks() {
+        let out = joined("<!-- start\n\nstill hidden\n\n-->\nvisible", 40);
+        assert_eq!(out, "visible");
+    }
+
+    #[test]
+    fn hard_breaks_and_crlf() {
+        assert_eq!(joined("one  \r\ntwo\r\nthree", 40), "one\ntwo three");
+        assert_eq!(joined("\tindented\ttab", 40).trim(), "indented    tab");
+    }
+
+    #[test]
+    fn wide_tables_shrink_and_wrap_cells() {
+        let out = plain(&render(
+            "| name | description |\n|:-:|---|\n| x | a fairly long description here |\n",
+            24,
+        ));
+        assert!(out.iter().all(|l| l.width() <= 24), "{out:#?}");
+        assert!(out.len() > 5, "cells wrapped onto extra lines: {out:#?}");
+        // centred column
+        assert!(
+            out[3].starts_with("│  x  │") || out[3].contains(" x "),
+            "{out:#?}"
+        );
+    }
+
+    #[test]
+    fn table_without_body_rows_and_ragged_rows() {
+        let out = plain(&render("| a | b |\n|---|---|\n| 1 |\n", 40));
+        assert_eq!(out[3], "│ 1 │   │");
+    }
+
+    #[test]
+    fn wrap_breaks_overlong_words_and_skips_leading_space() {
+        let s = |w: Vec<Vec<Span>>| {
+            w.iter()
+                .map(|l| l.iter().map(|s| s.content.as_ref()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            s(wrap(&[Span::raw("abcdefgh")], 3)),
+            vec!["abc", "def", "gh"]
+        );
+        assert_eq!(s(wrap(&[Span::raw("   lead")], 10)), vec!["lead"]);
+        assert_eq!(s(wrap(&[Span::raw("ab    cd")], 4)), vec!["ab", "cd"]);
+        assert_eq!(
+            s(wrap(&[Span::raw("a\u{a0}b c")], 3)),
+            vec!["a\u{a0}b", "c"]
+        );
+        assert_eq!(s(wrap(&[], 0)), vec![""]);
+    }
+
+    #[test]
+    fn narrow_widths_have_a_floor() {
+        let out = plain(&render("hello world", 1));
+        assert_eq!(out, vec!["hello world"]);
+    }
+
+    #[test]
+    fn empty_input() {
+        assert!(render("", 40).is_empty());
+        assert!(render("\n\n<!-- only a comment -->\n", 40).is_empty());
     }
 }
