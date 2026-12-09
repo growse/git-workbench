@@ -1,36 +1,27 @@
-# git-workbench 🛠️🐙
-
-> Because alt-tabbing to a browser to see if CI went green is a lifestyle choice, and not a good one.
+# git-workbench
 
 [![CI](https://github.com/growse/git-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/growse/git-workbench/actions/workflows/ci.yml)
 
-A keyboard-driven terminal UI for the pull requests and issues of whatever GitHub repo you're standing in. Browse them, read them, merge them, check them out — without leaving the terminal.
+A terminal UI for browsing the pull requests and issues of the GitHub repo you're in. You can read them, filter them, merge PRs and check out PR branches without going to the browser.
 
 ![git-workbench demo](docs/demo.avif)
 
-<sub>Recorded with [asciinema](https://asciinema.org). Prefer the real thing? `asciinema play docs/demo.cast`</sub>
+<sub>Recorded with [asciinema](https://asciinema.org); `asciinema play docs/demo.cast` plays the original.</sub>
 
 ## Features
 
-- 📂 **Zero config** — run it inside a clone and it finds the repo from your `upstream` remote (falling back to `origin`, then any GitHub remote)
-- 🗂️ **Two tabs** — pull requests and issues, one row each with title, author, status and age
-- 🚦 **PR status at a glance** — open / draft / merged / closed, CI result (✓ ✗ ●), review decision, diff size, merge conflicts
-- 👀 **Side-by-side preview** — the selected PR or issue's metadata and description, right next to the list
-- 📝 **Proper markdown rendering** — box-drawn tables, code blocks, nested and task lists, quotes, GitHub `> [!WARNING]` alerts, highlighted `@mentions` and `#refs`; HTML comments from PR templates are stripped
-- 🔀 **Merge from the list** — `m`, then pick merge, squash or rebase; warns you about drafts, conflicts and failing checks first, and multiple merges can run at once
-- 🌿 **Check out a PR** — `b` drops you out of the TUI onto the PR's branch, ready to poke at
-- 🌐 **Open in browser** — `o` for when you really do need the web UI
-- 🔍 **Filter** — `/` to narrow by title, author, label or number
-- 🔁 **State cycling** — `s` flips between open, merged, closed and all
-- ⚡ **Never blocks** — everything is fetched in the background; the UI stays responsive while GitHub thinks about it
-- 🦀 **Written in Rust** — guaranteed\* to have no bugs
-
-<sub>\* not a guarantee</sub>
+- Works out the repo from your git remotes (`upstream`, then `origin`, then any other GitHub remote), or takes `-R owner/repo`.
+- Separate tabs for PRs and issues. PRs show state, CI result, review decision, diff size and whether there are merge conflicts.
+- A preview pane with the selected item's details and its description rendered from markdown, including tables, code blocks, task lists and GitHub alerts. HTML comments left over from PR templates are hidden.
+- Merge with `m`, choosing merge, squash or rebase. It warns you first if the PR is a draft, has conflicts or has failing checks.
+- `b` exits and runs `gh pr checkout` for the selected PR.
+- Filter by title, author, label or number with `/`, and switch between open, merged, closed and all with `s`.
+- Loading and merging happen in the background, so the UI doesn't freeze while waiting on GitHub.
 
 ## Requirements
 
 - The [GitHub CLI](https://cli.github.com/) (`gh`), logged in (`gh auth login`). git-workbench uses it for all API calls, so it inherits your auth, hosts and permissions.
-- A terminal with truecolor support (most modern ones).
+- A terminal with truecolor support.
 
 ## Install
 
@@ -81,14 +72,15 @@ git-workbench -R owner/repo
 ### Notes
 
 - Up to 200 items are loaded per tab.
-- For merged and closed PRs, review decision, CI status and mergeability aren't fetched — they're the slowest things to ask GitHub for, and rarely interesting once a PR is done.
-- `b` runs `gh pr checkout` after the TUI exits, so you need to be inside a clone of the repo, and `gh` will refuse if you have uncommitted changes in the way.
+- Review decision, CI status and mergeability are only fetched for open PRs. They're slow for GitHub to compute and don't matter much once a PR is closed.
+- `b` runs `gh pr checkout` after the TUI exits, so it needs to be run from a clone of the repo. `gh` will refuse if uncommitted changes are in the way.
 
 ## Development
 
 ```sh
 just run      # run it (args pass through: just run -R owner/repo)
 just test     # tests + clippy
+just coverage # test coverage report (--html or --open for an HTML report)
 just build    # release build
 ```
 
