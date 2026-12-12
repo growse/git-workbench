@@ -1,6 +1,6 @@
 [package]
 name = "git-workbench"
-version = "0.1.0"
+version = "0.2.0"
 description = "A TUI for browsing and merging GitHub pull requests and issues for the current repo"
 license-file = "LICENSE"
 repository = "https://github.com/growse/git-workbench"
