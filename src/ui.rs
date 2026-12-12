@@ -1,6 +1,6 @@
 //! Rendering.
 
-use crate::app::{App, ISSUE_STATES, Mode, PR_STATES, Tab};
+use crate::app::{Action, App, ISSUE_STATES, Mode, PR_STATES, Tab};
 use crate::github::{Checks, Issue, Label, PullRequest, author_login};
 use crate::markdown::{self, wrap};
 use crate::theme::*;
@@ -56,11 +56,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_footer(f, app, footer);
 
     match &app.mode {
-        Mode::ConfirmMerge {
-            number,
-            title,
-            warning,
-        } => draw_merge_popup(f, *number, title, warning.as_deref()),
+        Mode::Confirm {
+            action,
+            targets,
+            warnings,
+        } => draw_confirm_popup(f, *action, targets, warnings),
         Mode::Help => draw_help(f),
         _ => {}
     }
@@ -76,15 +76,20 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     // Activity indicators, then the repo name pinned to the top-right corner.
     let spin = SPINNER[app.tick % SPINNER.len()];
     let mut right = vec![];
-    if !app.merging.is_empty() {
-        let prs = app
-            .merging
+    for (verb, prs) in [
+        ("merging", &app.merging.prs),
+        ("rebasing", &app.rebasing.prs),
+    ] {
+        if prs.is_empty() {
+            continue;
+        }
+        let prs = prs
             .iter()
             .map(|n| format!("#{n}"))
             .collect::<Vec<_>>()
             .join(" ");
         right.push(Span::styled(
-            format!("{spin} merging {prs}  "),
+            format!("{spin} {verb} {prs}  "),
             Style::new().fg(MAUVE),
         ));
     }
@@ -182,14 +187,38 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
 }
 
-fn table_block(title: &str) -> Block<'_> {
+fn table_block(title: &str, marked: usize) -> Block<'_> {
+    let mut spans = vec![Span::styled(
+        format!(" {title} "),
+        Style::new().fg(ACCENT).bold(),
+    )];
+    if marked > 0 {
+        spans.push(Span::styled(
+            format!(" {marked} selected "),
+            Style::new().fg(BASE).bg(MAUVE).bold(),
+        ));
+        spans.push(Span::raw(" "));
+    }
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(SURFACE))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::new().fg(ACCENT).bold(),
-        ))
+        .title(Line::from(spans))
+}
+
+/// The leading cell showing whether a row is marked for a bulk action.
+fn mark_cell(marked: bool) -> Cell<'static> {
+    Cell::from(Span::styled(
+        if marked { "●" } else { " " },
+        Style::new().fg(MAUVE),
+    ))
+}
+
+fn marked_row(row: Row<'static>, marked: bool) -> Row<'static> {
+    if marked {
+        row.style(Style::new().fg(MAUVE))
+    } else {
+        row
+    }
 }
 
 fn header_row(cols: &[&str]) -> Row<'static> {
@@ -217,7 +246,9 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
             if pr.mergeable.as_deref() == Some("CONFLICTING") && pr.state == "OPEN" {
                 title.push(Span::styled("  conflict", Style::new().fg(RED).italic()));
             }
+            let marked = app.marked_prs.contains(&pr.number);
             let mut cells = vec![
+                mark_cell(marked),
                 Cell::from(Span::styled(
                     format!("#{}", pr.number),
                     Style::new().fg(OVERLAY),
@@ -246,18 +277,19 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                 ago(&pr.updated_at),
                 Style::new().fg(SUBTEXT),
             )));
-            Row::new(cells)
+            marked_row(Row::new(cells), marked)
         })
         .collect();
 
     let mut widths = vec![
+        Constraint::Length(1),
         Constraint::Length(6),
         Constraint::Fill(1),
         Constraint::Length(14),
         Constraint::Length(8),
         Constraint::Length(2),
     ];
-    let mut headers = vec!["#", "Title", "Author", "Status", "CI"];
+    let mut headers = vec!["", "#", "Title", "Author", "Status", "CI"];
     if wide {
         widths.extend([Constraint::Length(9), Constraint::Length(12)]);
         headers.extend(["Review", "Diff"]);
@@ -268,7 +300,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     let len = rows.len();
     let table = Table::new(rows, widths)
         .header(header_row(&headers))
-        .block(table_block("Pull Requests"))
+        .block(table_block("Pull Requests", app.marked_prs.len()))
         .row_highlight_style(highlight())
         .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)))
         .column_spacing(if wide { 2 } else { 1 });
@@ -297,7 +329,9 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect) {
                 title.push(Span::raw(" "));
                 title.extend(label_spans(&is.labels));
             }
+            let marked = app.marked_issues.contains(&is.number);
             let mut cells = vec![
+                mark_cell(marked),
                 Cell::from(Span::styled(
                     format!("#{}", is.number),
                     Style::new().fg(OVERLAY),
@@ -333,18 +367,19 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect) {
                 ago(&is.updated_at),
                 Style::new().fg(SUBTEXT),
             )));
-            Row::new(cells)
+            marked_row(Row::new(cells), marked)
         })
         .collect();
 
     let mut widths = vec![
+        Constraint::Length(1),
         Constraint::Length(6),
         Constraint::Fill(1),
         Constraint::Length(14),
         Constraint::Length(8),
         Constraint::Length(4),
     ];
-    let mut headers = vec!["#", "Title", "Author", "State", "Cmts"];
+    let mut headers = vec!["", "#", "Title", "Author", "State", "Cmts"];
     if wide {
         widths.push(Constraint::Length(16));
         headers.push("Assignees");
@@ -355,7 +390,7 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect) {
     let len = rows.len();
     let table = Table::new(rows, widths)
         .header(header_row(&headers))
-        .block(table_block("Issues"))
+        .block(table_block("Issues", app.marked_issues.len()))
         .row_highlight_style(highlight())
         .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)))
         .column_spacing(if wide { 2 } else { 1 });
@@ -729,22 +764,21 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         (Mode::Filter, _) => &[("type", "filter"), ("enter", "done"), ("esc", "clear")],
         (_, Tab::Prs) => &[
             ("j/k", "move"),
-            ("tab", "switch"),
+            ("space", "select"),
             ("o", "open"),
             ("m", "merge"),
+            ("u", "rebase"),
             ("b", "checkout"),
             ("/", "filter"),
-            ("s", "state"),
             ("r", "refresh"),
             ("?", "help"),
             ("q", "quit"),
         ],
         (_, Tab::Issues) => &[
             ("j/k", "move"),
-            ("tab", "switch"),
+            ("space", "select"),
             ("o", "open"),
             ("/", "filter"),
-            ("s", "state"),
             ("r", "refresh"),
             ("?", "help"),
             ("q", "quit"),
@@ -771,21 +805,66 @@ fn popup_area(area: Rect, w: u16, h: u16) -> Rect {
     r
 }
 
-fn draw_merge_popup(f: &mut Frame, number: u64, title: &str, warning: Option<&str>) {
-    let area = popup_area(f.area(), 64, if warning.is_some() { 10 } else { 8 });
-    f.render_widget(Clear, area);
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(format!("#{number} "), Style::new().fg(OVERLAY)),
-            Span::styled(title.to_string(), Style::new().fg(TEXT).bold()),
-        ]),
-        Line::raw(""),
-    ];
-    if let Some(w) = warning {
+/// At most this many target PRs are listed in a confirmation popup.
+const MAX_LISTED: usize = 8;
+const POPUP_W: u16 = 64;
+
+/// Cut `s` to at most `width` columns, ending in an ellipsis if shortened.
+fn truncate(s: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if unicode_width::UnicodeWidthStr::width(s) <= width {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw + 1 > width {
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn draw_confirm_popup(
+    f: &mut Frame,
+    action: Action,
+    targets: &[(u64, String)],
+    warnings: &[String],
+) {
+    let mut lines = vec![];
+    for (n, title) in targets.iter().take(MAX_LISTED) {
+        lines.push(Line::from(vec![
+            Span::styled(format!("#{n} "), Style::new().fg(OVERLAY)),
+            Span::styled(
+                truncate(title, POPUP_W as usize - 6 - format!("#{n} ").len()),
+                Style::new().fg(TEXT).bold(),
+            ),
+        ]));
+    }
+    if targets.len() > MAX_LISTED {
         lines.push(Line::from(Span::styled(
-            format!("⚠  {w}"),
-            Style::new().fg(YELLOW).bold(),
+            format!("…and {} more", targets.len() - MAX_LISTED),
+            Style::new().fg(OVERLAY).italic(),
         )));
+    }
+    lines.push(Line::raw(""));
+    if !warnings.is_empty() {
+        for w in warnings.iter().take(MAX_LISTED) {
+            lines.push(Line::from(Span::styled(
+                format!("⚠  {w}"),
+                Style::new().fg(YELLOW).bold(),
+            )));
+        }
+        if warnings.len() > MAX_LISTED {
+            lines.push(Line::from(Span::styled(
+                format!("⚠  …and {} more", warnings.len() - MAX_LISTED),
+                Style::new().fg(YELLOW).bold(),
+            )));
+        }
         lines.push(Line::raw(""));
     }
     let key = |k: &str, d: &str, c: Color| {
@@ -795,21 +874,34 @@ fn draw_merge_popup(f: &mut Frame, number: u64, title: &str, warning: Option<&st
         ]
     };
     let mut opts = vec![];
-    opts.extend(key("m", "merge", GREEN));
-    opts.extend(key("s", "squash", ACCENT));
-    opts.extend(key("r", "rebase", MAUVE));
+    let (title, color) = match action {
+        Action::Merge => {
+            opts.extend(key("m", "merge", GREEN));
+            opts.extend(key("s", "squash", ACCENT));
+            opts.extend(key("r", "rebase", MAUVE));
+            ("Merge", GREEN)
+        }
+        Action::Rebase => {
+            opts.extend(key("u", "rebase onto base", MAUVE));
+            ("Rebase", MAUVE)
+        }
+    };
     opts.extend(key("esc", "cancel", OVERLAY));
     lines.push(Line::from(opts));
 
+    let title = match targets.len() {
+        1 => format!(" {title} pull request? "),
+        n => format!(" {title} {n} pull requests? "),
+    };
+    // Lines plus border and top padding; the key row may wrap on narrow terminals.
+    let area = popup_area(f.area(), POPUP_W, lines.len() as u16 + 4);
+    f.render_widget(Clear, area);
     f.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: true }).block(
             Block::bordered()
                 .border_type(BorderType::Rounded)
-                .border_style(Style::new().fg(GREEN))
-                .title(Span::styled(
-                    " Merge pull request? ",
-                    Style::new().fg(GREEN).bold(),
-                ))
+                .border_style(Style::new().fg(color))
+                .title(Span::styled(title, Style::new().fg(color).bold()))
                 .padding(ratatui::widgets::Padding::new(2, 2, 1, 0))
                 .style(Style::new().bg(BASE)),
         ),
@@ -823,15 +915,19 @@ fn draw_help(f: &mut Frame) {
         ("g / G", "Jump to top / bottom"),
         ("PgUp / PgDn", "Move 10 rows"),
         ("tab  h / l  1 / 2", "Switch tab"),
+        ("space", "Select row for a bulk action"),
+        ("a", "Select / deselect all visible rows"),
         ("o", "Open in browser"),
         ("m", "Merge PR (choose merge/squash/rebase)"),
+        ("u", "Rebase PR branch onto its base"),
         ("b", "Check out PR branch locally and quit"),
         ("/", "Filter by title, author, label, #"),
         ("s", "Cycle state filter (open/closed/…)"),
         ("enter / p", "Toggle preview pane"),
         ("J / K", "Scroll preview"),
         ("r / R", "Refresh tab / everything"),
-        ("q / esc", "Quit"),
+        ("esc", "Clear selection / filter, or quit"),
+        ("q", "Quit"),
     ];
     let area = popup_area(f.area(), 60, rows.len() as u16 + 4);
     f.render_widget(Clear, area);
@@ -1081,11 +1177,13 @@ mod tests {
         assert!(out.contains("No issues"), "{out}");
 
         app.loading_issues = true;
-        app.merging = vec![7, 8];
+        app.merging.prs = vec![7, 8];
+        app.rebasing.prs = vec![9];
         let out = render(&mut app, 120, 30);
         assert!(!out.contains("No issues"), "{out}");
         assert!(out.contains("loading"), "{out}");
         assert!(out.contains("merging #7 #8"), "{out}");
+        assert!(out.contains("rebasing #9"), "{out}");
     }
 
     #[test]
@@ -1137,6 +1235,50 @@ mod tests {
         press(&mut app, "Gm");
         let out = render(&mut app, 120, 30);
         assert!(out.contains("⚠  This PR is a draft."), "{out}");
+    }
+
+    #[test]
+    fn marked_rows_and_bulk_popup() {
+        let mut app = fixtures::app();
+        app.prs[1].title = "x".repeat(200);
+        press(&mut app, "  ");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("2 selected"), "{out}");
+        assert_eq!(out.matches("● #10").count(), 2, "{out}");
+        assert!(out.contains("space  select"), "{out}");
+
+        press(&mut app, "u");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("Rebase 2 pull requests?"), "{out}");
+        assert!(out.contains("#101 Add widgets"), "{out}");
+        assert!(out.contains("xxx…"), "long titles are cut\n{out}");
+        assert!(out.contains("rebase onto base"), "{out}");
+
+        app.mode = crate::app::Mode::Normal;
+        app.handle_msg(Msg::Prs(
+            0,
+            Ok((1..=12)
+                .map(|n| fixtures::pr(n, &format!("PR {n}"), json!({"isDraft": true})))
+                .collect()),
+        ));
+        press(&mut app, "am");
+        let out = render(&mut app, 120, 40);
+        assert!(out.contains("Merge 12 pull requests?"), "{out}");
+        assert!(out.contains("…and 4 more"), "{out}");
+        assert!(out.contains("⚠  …and 4 more"), "{out}");
+        assert!(out.contains(" esc  cancel"), "key row still visible\n{out}");
+
+        app.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        press(&mut app, "2 ");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("1 selected"), "{out}");
+    }
+
+    #[test]
+    fn truncation() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("abcdefghij", 5), "abcd…");
+        assert_eq!(truncate("日本語テキスト", 7), "日本語…");
     }
 
     #[test]

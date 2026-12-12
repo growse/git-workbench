@@ -1,4 +1,5 @@
-//! Thin wrapper over the `gh` CLI: repo detection, listing PRs/issues, merging.
+//! Thin wrapper over the `gh` CLI: repo detection, listing PRs/issues, merging
+//! and rebasing.
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -360,6 +361,19 @@ pub fn merge_pr(repo: &str, number: u64, method: MergeMethod) -> Result<()> {
         "-R",
         repo,
         method.flag(),
+    ]))?;
+    Ok(())
+}
+
+/// Bring a PR's branch up to date by rebasing it onto its base branch.
+pub fn rebase_pr(repo: &str, number: u64) -> Result<()> {
+    run(Command::new("gh").args([
+        "pr",
+        "update-branch",
+        &number.to_string(),
+        "-R",
+        repo,
+        "--rebase",
     ]))?;
     Ok(())
 }

@@ -6,6 +6,7 @@ use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::TableState;
+use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Instant;
@@ -16,13 +17,21 @@ pub enum Tab {
     Issues,
 }
 
+/// Something done to one or more PRs that needs confirming first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Merge,
+    Rebase,
+}
+
 pub enum Mode {
     Normal,
     Filter,
-    ConfirmMerge {
-        number: u64,
-        title: String,
-        warning: Option<String>,
+    Confirm {
+        action: Action,
+        /// The PRs to act on, as (number, title).
+        targets: Vec<(u64, String)>,
+        warnings: Vec<String>,
     },
     Help,
 }
@@ -32,6 +41,69 @@ pub enum Msg {
     Prs(u64, Result<Vec<PullRequest>>),
     Issues(u64, Result<Vec<Issue>>),
     Merged(u64, MergeMethod, Result<()>),
+    Rebased(u64, Result<()>),
+}
+
+/// PRs with an operation in flight, plus how the ones that have finished
+/// went, so a single summary can be shown once they're all done.
+#[derive(Default)]
+pub struct InFlight {
+    pub prs: Vec<u64>,
+    ok: Vec<u64>,
+    failed: Vec<(u64, String)>,
+}
+
+impl InFlight {
+    fn start(&mut self, numbers: &[u64]) {
+        if self.prs.is_empty() {
+            self.ok.clear();
+            self.failed.clear();
+        }
+        self.prs.extend_from_slice(numbers);
+    }
+
+    /// Record a result. Once nothing is left in flight, returns a summary of
+    /// the whole batch and whether anything in it failed.
+    fn finish(
+        &mut self,
+        n: u64,
+        res: Result<()>,
+        verb: &str,
+        noun: &str,
+    ) -> Option<(String, bool)> {
+        self.prs.retain(|m| *m != n);
+        match res {
+            Ok(()) => self.ok.push(n),
+            Err(e) => self.failed.push((n, e.to_string())),
+        }
+        if !self.prs.is_empty() {
+            return None;
+        }
+        let list = |ns: &[u64]| {
+            ns.iter()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let summary = match (self.ok.as_slice(), self.failed.as_slice()) {
+            ([n], []) => format!("{verb} PR #{n}"),
+            (ok, []) => format!("{verb} {} PRs: {}", ok.len(), list(ok)),
+            ([], [(n, e)]) => format!("{noun} of #{n} failed: {e}"),
+            (ok, failed) => {
+                let failed = failed
+                    .iter()
+                    .map(|(n, e)| format!("#{n} ({e})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if ok.is_empty() {
+                    format!("{noun} failed for {failed}")
+                } else {
+                    format!("{verb} {}; {noun} failed for {failed}", list(ok))
+                }
+            }
+        };
+        Some((summary, !self.failed.is_empty()))
+    }
 }
 
 pub const PR_STATES: &[&str] = &["open", "merged", "closed", "all"];
@@ -65,7 +137,12 @@ pub struct App {
     /// Rendered preview body, keyed by (url, updated_at, width).
     pub preview_cache: Option<((String, String, u16), Vec<ratatui::text::Line<'static>>)>,
     /// PRs with a merge currently in flight.
-    pub merging: Vec<u64>,
+    pub merging: InFlight,
+    /// PRs with a rebase currently in flight.
+    pub rebasing: InFlight,
+    /// Rows marked for a bulk action, by number.
+    pub marked_prs: BTreeSet<u64>,
+    pub marked_issues: BTreeSet<u64>,
     pub status: Option<Status>,
     pub tick: usize,
     pub quit: bool,
@@ -105,7 +182,10 @@ impl App {
             issue_gen: 0,
             detail_area: None,
             preview_cache: None,
-            merging: vec![],
+            merging: InFlight::default(),
+            rebasing: InFlight::default(),
+            marked_prs: BTreeSet::new(),
+            marked_issues: BTreeSet::new(),
             status: None,
             tick: 0,
             quit: false,
@@ -158,7 +238,7 @@ impl App {
         let stale = match &msg {
             Msg::Prs(g, _) => *g != self.pr_gen,
             Msg::Issues(g, _) => *g != self.issue_gen,
-            Msg::Merged(..) => false,
+            Msg::Merged(..) | Msg::Rebased(..) => false,
         };
         if stale {
             return;
@@ -168,6 +248,8 @@ impl App {
                 self.loading_prs = false;
                 match res {
                     Ok(prs) => {
+                        self.marked_prs
+                            .retain(|n| prs.iter().any(|p| p.number == *n));
                         self.prs = prs;
                         self.clamp_all();
                     }
@@ -178,6 +260,8 @@ impl App {
                 self.loading_issues = false;
                 match res {
                     Ok(issues) => {
+                        self.marked_issues
+                            .retain(|n| issues.iter().any(|i| i.number == *n));
                         self.issues = issues;
                         self.clamp_all();
                     }
@@ -185,16 +269,24 @@ impl App {
                 }
             }
             Msg::Merged(n, method, res) => {
-                self.merging.retain(|m| *m != n);
-                match res {
-                    Ok(()) => {
-                        self.set_info(format!("{} PR #{n}", method.verb()));
-                        self.refresh_prs();
-                    }
-                    Err(e) => self.set_error(format!("Merge of #{n} failed: {e}")),
-                }
+                let done = self.merging.finish(n, res, method.verb(), "Merge");
+                self.batch_done(done);
+            }
+            Msg::Rebased(n, res) => {
+                let done = self.rebasing.finish(n, res, "Rebased", "Rebase");
+                self.batch_done(done);
             }
         }
+    }
+
+    fn batch_done(&mut self, done: Option<(String, bool)>) {
+        let Some((text, failed)) = done else { return };
+        if failed {
+            self.set_error(text);
+        } else {
+            self.set_info(text);
+        }
+        self.refresh_prs();
     }
 
     fn set_info(&mut self, text: String) {
@@ -251,6 +343,67 @@ impl App {
         self.issue_table
             .selected()
             .and_then(|i| self.visible_issues().get(i).copied())
+    }
+
+    /// What an action applies to: the marked rows if there are any, otherwise
+    /// the highlighted one.
+    pub fn pr_targets(&self) -> Vec<&PullRequest> {
+        if self.marked_prs.is_empty() {
+            self.selected_pr().into_iter().collect()
+        } else {
+            self.prs
+                .iter()
+                .filter(|p| self.marked_prs.contains(&p.number))
+                .collect()
+        }
+    }
+
+    pub fn issue_targets(&self) -> Vec<&Issue> {
+        if self.marked_issues.is_empty() {
+            self.selected_issue().into_iter().collect()
+        } else {
+            self.issues
+                .iter()
+                .filter(|i| self.marked_issues.contains(&i.number))
+                .collect()
+        }
+    }
+
+    fn marks(&mut self) -> &mut BTreeSet<u64> {
+        match self.tab {
+            Tab::Prs => &mut self.marked_prs,
+            Tab::Issues => &mut self.marked_issues,
+        }
+    }
+
+    fn toggle_mark(&mut self) {
+        let n = match self.tab {
+            Tab::Prs => self.selected_pr().map(|p| p.number),
+            Tab::Issues => self.selected_issue().map(|i| i.number),
+        };
+        if let Some(n) = n {
+            let marks = self.marks();
+            if !marks.remove(&n) {
+                marks.insert(n);
+            }
+            self.move_by(1);
+        }
+    }
+
+    /// Mark every visible row, or unmark them all if they're all marked already.
+    fn toggle_mark_all(&mut self) {
+        let visible: Vec<u64> = match self.tab {
+            Tab::Prs => self.visible_prs().iter().map(|p| p.number).collect(),
+            Tab::Issues => self.visible_issues().iter().map(|i| i.number).collect(),
+        };
+        let marks = self.marks();
+        if visible.iter().all(|n| marks.contains(n)) {
+            for n in &visible {
+                marks.remove(n);
+            }
+        } else {
+            marks.extend(visible);
+        }
     }
 
     fn current(&mut self) -> (&mut TableState, usize) {
@@ -315,47 +468,87 @@ impl App {
     // ---------- actions ----------
 
     fn open_selected(&mut self) {
-        let url = match self.tab {
-            Tab::Prs => self.selected_pr().map(|p| p.url.clone()),
-            Tab::Issues => self.selected_issue().map(|i| i.url.clone()),
+        let urls: Vec<String> = match self.tab {
+            Tab::Prs => self.pr_targets().iter().map(|p| p.url.clone()).collect(),
+            Tab::Issues => self.issue_targets().iter().map(|i| i.url.clone()).collect(),
         };
-        if let Some(url) = url {
-            match open::that_detached(&url) {
-                Ok(()) => self.set_info(format!("Opened {url}")),
-                Err(e) => self.set_error(format!("Could not open browser: {e}")),
+        for url in &urls {
+            if let Err(e) = open::that_detached(url) {
+                self.set_error(format!("Could not open browser: {e}"));
+                return;
             }
+        }
+        match urls.as_slice() {
+            [] => {}
+            [url] => self.set_info(format!("Opened {url}")),
+            _ => self.set_info(format!("Opened {} in the browser", urls.len())),
         }
     }
 
-    fn request_merge(&mut self) {
-        if self.tab != Tab::Prs {
-            self.set_error("Merging only applies to pull requests".into());
-            return;
-        }
-        let Some(pr) = self.selected_pr() else { return };
-        if self.merging.contains(&pr.number) {
-            let msg = format!("PR #{} is already being merged", pr.number);
-            self.set_error(msg);
-            return;
-        }
-        if pr.state != "OPEN" {
-            let msg = format!("PR #{} is {}", pr.number, pr.state.to_lowercase());
-            self.set_error(msg);
-            return;
-        }
-        let warning = if pr.is_draft {
-            Some("This PR is a draft.".to_string())
-        } else if pr.mergeable.as_deref() == Some("CONFLICTING") {
-            Some("This PR has merge conflicts.".to_string())
-        } else if pr.checks() == github::Checks::Failing {
-            Some("Some checks are failing.".to_string())
+    /// Why an action can't be applied to a PR right now, if it can't.
+    fn blocker(&self, pr: &PullRequest) -> Option<String> {
+        if self.merging.prs.contains(&pr.number) {
+            Some("is already being merged".into())
+        } else if self.rebasing.prs.contains(&pr.number) {
+            Some("is being rebased".into())
+        } else if pr.state != "OPEN" {
+            Some(format!("is {}", pr.state.to_lowercase()))
         } else {
             None
-        };
-        self.mode = Mode::ConfirmMerge {
-            number: pr.number,
-            title: pr.title.clone(),
-            warning,
+        }
+    }
+
+    fn request(&mut self, action: Action) {
+        if self.tab != Tab::Prs {
+            let what = match action {
+                Action::Merge => "Merging",
+                Action::Rebase => "Rebasing",
+            };
+            self.set_error(format!("{what} only applies to pull requests"));
+            return;
+        }
+        let prs = self.pr_targets();
+        let single = prs.len() == 1;
+        let mut targets = vec![];
+        let mut skipped = vec![];
+        let mut warnings = vec![];
+        for pr in prs {
+            if let Some(why) = self.blocker(pr) {
+                skipped.push(format!("#{} {why}", pr.number));
+                continue;
+            }
+            targets.push((pr.number, pr.title.clone()));
+            if action == Action::Merge {
+                let subject = if single {
+                    "This PR".to_string()
+                } else {
+                    format!("#{}", pr.number)
+                };
+                if pr.is_draft {
+                    warnings.push(format!("{subject} is a draft."));
+                } else if pr.mergeable.as_deref() == Some("CONFLICTING") {
+                    warnings.push(format!("{subject} has merge conflicts."));
+                } else if pr.checks() == github::Checks::Failing {
+                    warnings.push(format!("{subject} has failing checks."));
+                }
+            }
+        }
+        if targets.is_empty() {
+            match skipped.as_slice() {
+                [] => {}
+                [why] => self.set_error(format!("PR {why}")),
+                _ => self.set_error(format!(
+                    "None of the selected PRs can be changed: {}",
+                    skipped.join(", ")
+                )),
+            }
+            return;
+        }
+        warnings.extend(skipped.into_iter().map(|s| format!("Skipping {s}.")));
+        self.mode = Mode::Confirm {
+            action,
+            targets,
+            warnings,
         };
     }
 
@@ -370,13 +563,31 @@ impl App {
         }
     }
 
-    fn do_merge(&mut self, number: u64, method: MergeMethod) {
+    /// Merge the PRs one after another: merging several into the same base
+    /// at once tends to fail with "base branch was modified".
+    fn do_merge(&mut self, numbers: Vec<u64>, method: MergeMethod) {
         self.mode = Mode::Normal;
-        self.merging.push(number);
+        self.marked_prs.clear();
+        self.merging.start(&numbers);
         let (tx, repo) = (self.tx.clone(), self.repo.clone());
         thread::spawn(move || {
-            let res = github::merge_pr(&repo, number, method);
-            let _ = tx.send(Msg::Merged(number, method, res));
+            for n in numbers {
+                let res = github::merge_pr(&repo, n, method);
+                let _ = tx.send(Msg::Merged(n, method, res));
+            }
+        });
+    }
+
+    fn do_rebase(&mut self, numbers: Vec<u64>) {
+        self.mode = Mode::Normal;
+        self.marked_prs.clear();
+        self.rebasing.start(&numbers);
+        let (tx, repo) = (self.tx.clone(), self.repo.clone());
+        thread::spawn(move || {
+            for n in numbers {
+                let res = github::rebase_pr(&repo, n);
+                let _ = tx.send(Msg::Rebased(n, res));
+            }
         });
     }
 
@@ -432,15 +643,21 @@ impl App {
                 }
                 _ => {}
             },
-            Mode::ConfirmMerge { number, .. } => {
-                let n = *number;
-                match key.code {
-                    KeyCode::Char('m' | 'y') | KeyCode::Enter => {
-                        self.do_merge(n, MergeMethod::Merge)
+            Mode::Confirm {
+                action, targets, ..
+            } => {
+                let action = *action;
+                let ns: Vec<u64> = targets.iter().map(|(n, _)| *n).collect();
+                match (action, key.code) {
+                    (_, KeyCode::Esc | KeyCode::Char('n' | 'q')) => self.mode = Mode::Normal,
+                    (Action::Merge, KeyCode::Char('m' | 'y') | KeyCode::Enter) => {
+                        self.do_merge(ns, MergeMethod::Merge)
                     }
-                    KeyCode::Char('s') => self.do_merge(n, MergeMethod::Squash),
-                    KeyCode::Char('r') => self.do_merge(n, MergeMethod::Rebase),
-                    KeyCode::Esc | KeyCode::Char('n' | 'q') => self.mode = Mode::Normal,
+                    (Action::Merge, KeyCode::Char('s')) => self.do_merge(ns, MergeMethod::Squash),
+                    (Action::Merge, KeyCode::Char('r')) => self.do_merge(ns, MergeMethod::Rebase),
+                    (Action::Rebase, KeyCode::Char('u' | 'y') | KeyCode::Enter) => {
+                        self.do_rebase(ns)
+                    }
                     _ => {}
                 }
             }
@@ -451,6 +668,7 @@ impl App {
     fn on_normal_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc if !self.marks().is_empty() => self.marks().clear(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
                 self.clamp_all();
@@ -489,7 +707,10 @@ impl App {
                 self.refresh_issues();
             }
             KeyCode::Char('o') => self.open_selected(),
-            KeyCode::Char('m') => self.request_merge(),
+            KeyCode::Char('m') => self.request(Action::Merge),
+            KeyCode::Char('u') => self.request(Action::Rebase),
+            KeyCode::Char(' ') => self.toggle_mark(),
+            KeyCode::Char('a') => self.toggle_mark_all(),
             KeyCode::Char('b') => self.request_checkout(),
             _ => {}
         }
@@ -646,16 +867,219 @@ mod tests {
     #[test]
     fn failed_merge_clears_in_flight_and_reports() {
         let mut app = app();
-        app.merging = vec![101, 102];
+        app.merging.start(&[101]);
         app.handle_msg(Msg::Merged(
             101,
             MergeMethod::Squash,
             Err(anyhow!("conflict")),
         ));
-        assert_eq!(app.merging, vec![102]);
+        assert!(app.merging.prs.is_empty());
         let st = app.status.unwrap();
         assert!(st.error);
         assert_eq!(st.text, "Merge of #101 failed: conflict");
+    }
+
+    #[test]
+    fn batch_reports_once_everything_is_done() {
+        let mut app = app();
+        app.merging.start(&[101, 102, 103]);
+        app.handle_msg(Msg::Merged(101, MergeMethod::Squash, Ok(())));
+        assert_eq!(app.merging.prs, vec![102, 103]);
+        assert!(app.status.is_none(), "no report while some are in flight");
+        app.handle_msg(Msg::Merged(102, MergeMethod::Squash, Err(anyhow!("nope"))));
+        app.handle_msg(Msg::Merged(103, MergeMethod::Squash, Ok(())));
+        let st = app.status.take().unwrap();
+        assert!(st.error);
+        assert_eq!(
+            st.text,
+            "Squash-merged #101 #103; Merge failed for #102 (nope)"
+        );
+
+        // a new batch starts with a clean tally
+        app.rebasing.start(&[101, 102]);
+        app.handle_msg(Msg::Rebased(101, Ok(())));
+        app.handle_msg(Msg::Rebased(102, Ok(())));
+        let st = app.status.take().unwrap();
+        assert!(!st.error);
+        assert_eq!(st.text, "Rebased 2 PRs: #101 #102");
+
+        app.rebasing.start(&[101]);
+        app.handle_msg(Msg::Rebased(101, Ok(())));
+        assert_eq!(app.status.take().unwrap().text, "Rebased PR #101");
+
+        app.rebasing.start(&[101, 102]);
+        app.handle_msg(Msg::Rebased(101, Err(anyhow!("a"))));
+        app.handle_msg(Msg::Rebased(102, Err(anyhow!("b"))));
+        assert_eq!(
+            app.status.take().unwrap().text,
+            "Rebase failed for #101 (a), #102 (b)"
+        );
+    }
+
+    fn marked(app: &App) -> Vec<u64> {
+        match app.tab {
+            Tab::Prs => app.marked_prs.iter().copied().collect(),
+            Tab::Issues => app.marked_issues.iter().copied().collect(),
+        }
+    }
+
+    #[test]
+    fn marking_rows() {
+        let mut app = app();
+        press(&mut app, " ");
+        assert_eq!(marked(&app), vec![101]);
+        assert_eq!(selected_pr(&app), 102, "space moves down");
+        press(&mut app, "j ");
+        assert_eq!(marked(&app), vec![101, 103]);
+        press(&mut app, "k ");
+        assert_eq!(marked(&app), vec![101, 102, 103]);
+        press(&mut app, "k ");
+        assert_eq!(marked(&app), vec![101, 103], "space toggles");
+
+        // marks are per tab
+        press(&mut app, "2");
+        assert!(marked(&app).is_empty());
+        press(&mut app, "a");
+        assert_eq!(marked(&app), vec![201, 202]);
+        press(&mut app, "a");
+        assert!(marked(&app).is_empty(), "a again unmarks all");
+
+        // a only touches visible rows
+        press(&mut app, "1");
+        app.filter = "gadg".into();
+        press(&mut app, "a");
+        assert_eq!(marked(&app), vec![101, 102, 103]);
+        press(&mut app, "a");
+        assert_eq!(marked(&app), vec![101, 103]);
+
+        // esc clears marks before the filter, and doesn't quit
+        app.on_key(key(KeyCode::Esc));
+        assert!(marked(&app).is_empty());
+        assert_eq!(app.filter, "gadg");
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn marks_are_pruned_when_rows_go_away() {
+        let mut app = app();
+        app.marked_prs.extend([101, 103]);
+        app.marked_issues.extend([201]);
+        app.handle_msg(Msg::Prs(0, Ok(vec![pr(103, "still here", json!({}))])));
+        app.handle_msg(Msg::Issues(0, Ok(vec![])));
+        assert_eq!(
+            app.marked_prs.iter().copied().collect::<Vec<_>>(),
+            vec![103]
+        );
+        assert!(app.marked_issues.is_empty());
+    }
+
+    #[test]
+    fn actions_target_marked_rows_or_the_selection() {
+        let mut app = app();
+        let numbers = |app: &App| {
+            app.pr_targets()
+                .iter()
+                .map(|p| p.number)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(&app), vec![101]);
+        app.marked_prs.extend([103, 102]);
+        assert_eq!(numbers(&app), vec![102, 103], "in list order");
+        // marked rows hidden by the filter still count
+        app.filter = "draft".into();
+        assert_eq!(numbers(&app), vec![102, 103]);
+
+        app.marked_issues.insert(202);
+        assert_eq!(
+            app.issue_targets()
+                .iter()
+                .map(|i| i.number)
+                .collect::<Vec<_>>(),
+            vec![202]
+        );
+    }
+
+    fn confirm(app: &App) -> (Action, Vec<u64>, Vec<String>) {
+        match &app.mode {
+            Mode::Confirm {
+                action,
+                targets,
+                warnings,
+            } => (
+                *action,
+                targets.iter().map(|(n, _)| *n).collect(),
+                warnings.clone(),
+            ),
+            _ => panic!("expected a confirmation"),
+        }
+    }
+
+    #[test]
+    fn bulk_merge_warns_per_pr_and_skips_ineligible() {
+        let mut app = app();
+        app.handle_msg(Msg::Prs(
+            0,
+            Ok(vec![
+                pr(1, "ok", json!({})),
+                pr(2, "draft", json!({"isDraft": true})),
+                pr(3, "old", json!({"state": "MERGED"})),
+                pr(4, "busy", json!({})),
+            ]),
+        ));
+        app.rebasing.start(&[4]);
+        press(&mut app, "am");
+        let (action, targets, warnings) = confirm(&app);
+        assert_eq!(action, Action::Merge);
+        assert_eq!(targets, vec![1, 2]);
+        assert_eq!(
+            warnings,
+            vec![
+                "#2 is a draft.",
+                "Skipping #3 is merged.",
+                "Skipping #4 is being rebased."
+            ]
+        );
+
+        // confirming merges them all, sequentially, and clears the marks
+        app.on_key(key(KeyCode::Char('s')));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.merging.prs, vec![1, 2]);
+        assert!(app.marked_prs.is_empty());
+    }
+
+    #[test]
+    fn bulk_action_with_nothing_eligible_is_refused() {
+        let mut app = app();
+        app.merging.start(&[101, 102]);
+        app.marked_prs.extend([101, 102]);
+        press(&mut app, "u");
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(
+            app.status.unwrap().text,
+            "None of the selected PRs can be changed: #101 is already being merged, #102 is already being merged"
+        );
+    }
+
+    #[test]
+    fn rebase_confirmation_flow() {
+        let mut app = app();
+        press(&mut app, "u");
+        let (action, targets, warnings) = confirm(&app);
+        assert_eq!(action, Action::Rebase);
+        assert_eq!(targets, vec![101]);
+        assert!(warnings.is_empty());
+        // merge keys don't apply to a rebase
+        press(&mut app, "ms");
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.rebasing.prs.is_empty());
+
+        press(&mut app, "2u");
+        assert_eq!(
+            app.status.take().unwrap().text,
+            "Rebasing only applies to pull requests"
+        );
     }
 
     #[test]
@@ -845,20 +1269,20 @@ mod tests {
         let mut app = app();
         press(&mut app, "m");
         match &app.mode {
-            Mode::ConfirmMerge {
-                number,
-                title,
-                warning,
+            Mode::Confirm {
+                action,
+                targets,
+                warnings,
             } => {
-                assert_eq!(*number, 101);
-                assert_eq!(title, "Add widgets");
-                assert_eq!(*warning, None);
+                assert_eq!(*action, Action::Merge);
+                assert_eq!(*targets, vec![(101, "Add widgets".to_string())]);
+                assert!(warnings.is_empty());
             }
             _ => panic!("expected merge confirmation"),
         }
         // unrelated keys keep the dialog open
-        press(&mut app, "x");
-        assert!(matches!(app.mode, Mode::ConfirmMerge { .. }));
+        press(&mut app, "xu");
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
         app.mode = Mode::Normal;
         for k in [
             key(KeyCode::Esc),
@@ -866,18 +1290,18 @@ mod tests {
             key(KeyCode::Char('q')),
         ] {
             press(&mut app, "m");
-            assert!(matches!(app.mode, Mode::ConfirmMerge { .. }));
+            assert!(matches!(app.mode, Mode::Confirm { .. }));
             app.on_key(k);
             assert!(matches!(app.mode, Mode::Normal), "{k:?}");
             assert!(!app.quit);
         }
-        assert!(app.merging.is_empty());
+        assert!(app.merging.prs.is_empty());
     }
 
     fn merge_warning(app: &mut App) -> Option<String> {
         app.on_key(key(KeyCode::Char('m')));
         let w = match &app.mode {
-            Mode::ConfirmMerge { warning, .. } => warning.clone(),
+            Mode::Confirm { warnings, .. } => warnings.first().cloned(),
             _ => panic!("expected merge confirmation"),
         };
         app.mode = Mode::Normal;
@@ -908,14 +1332,14 @@ mod tests {
         press(&mut app, "j");
         assert_eq!(
             merge_warning(&mut app).as_deref(),
-            Some("Some checks are failing.")
+            Some("This PR has failing checks.")
         );
     }
 
     #[test]
     fn merge_refusals() {
         let mut app = app();
-        app.merging.push(101);
+        app.merging.start(&[101]);
         press(&mut app, "m");
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(
