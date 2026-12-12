@@ -110,8 +110,11 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
-    let count = |n: usize, total: usize| {
-        if n == total {
+    let spin = SPINNER[app.tick % SPINNER.len()];
+    let count = |n: usize, total: usize, loading: bool| {
+        if loading {
+            spin.to_string()
+        } else if n == total {
             format!("{n}")
         } else {
             format!("{n}/{total}")
@@ -144,14 +147,18 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![Span::raw(" ")];
     spans.extend(pill(
         "Pull Requests",
-        count(app.visible_prs().len(), app.prs.len()),
+        count(app.visible_prs().len(), app.prs.len(), app.loading_prs),
         PR_STATES[app.pr_state],
         app.tab == Tab::Prs,
     ));
     spans.push(Span::raw("  "));
     spans.extend(pill(
         "Issues",
-        count(app.visible_issues().len(), app.issues.len()),
+        count(
+            app.visible_issues().len(),
+            app.issues.len(),
+            app.loading_issues,
+        ),
         ISSUE_STATES[app.issue_state],
         app.tab == Tab::Issues,
     ));
@@ -312,8 +319,10 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
         area,
         len,
         sel,
-        len == 0 && !app.loading_prs,
+        app.loading_prs,
+        app.tick,
         "No pull requests",
+        "Loading pull requests…",
     );
 }
 
@@ -402,8 +411,10 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect) {
         area,
         len,
         sel,
-        len == 0 && !app.loading_issues,
+        app.loading_issues,
+        app.tick,
         "No issues",
+        "Loading issues…",
     );
 }
 
@@ -458,8 +469,23 @@ fn diff_spans(add: u64, del: u64) -> Vec<Span<'static>> {
     ]
 }
 
-fn finish_list(f: &mut Frame, area: Rect, len: usize, sel: Option<usize>, empty: bool, msg: &str) {
-    if empty {
+#[allow(clippy::too_many_arguments)]
+fn finish_list(
+    f: &mut Frame,
+    area: Rect,
+    len: usize,
+    sel: Option<usize>,
+    loading: bool,
+    tick: usize,
+    empty_msg: &str,
+    loading_msg: &str,
+) {
+    if len == 0 {
+        let msg = if loading {
+            format!("{} {loading_msg}", SPINNER[tick % SPINNER.len()])
+        } else {
+            empty_msg.to_string()
+        };
         let inner = area.inner(Margin {
             horizontal: 2,
             vertical: 3,
@@ -1181,6 +1207,8 @@ mod tests {
         app.rebasing.prs = vec![9];
         let out = render(&mut app, 120, 30);
         assert!(!out.contains("No issues"), "{out}");
+        assert!(out.contains("Loading issues…"), "{out}");
+        assert!(out.contains(&format!(" {} ", SPINNER[0])), "{out}");
         assert!(out.contains("loading"), "{out}");
         assert!(out.contains("merging #7 #8"), "{out}");
         assert!(out.contains("rebasing #9"), "{out}");
