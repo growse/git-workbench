@@ -1,236 +1,78 @@
-//! Thin wrapper over the `gh` CLI: repo detection, listing PRs/issues, merging
-//! and rebasing.
+//! GitHub, via octocrab. Lists come from GraphQL because the REST API can't
+//! return CI, review and diff details (or issues without PRs) in one go.
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::auth::Token;
+use crate::forge::{
+    Author, Checks, Forge, Issue, Kind, Label, MergeMethod, PullRequest, Repo, paginate,
+};
+use anyhow::{Context, Result, anyhow};
+use octocrab::service::middleware::retry::RetryConfig;
+use octocrab::{Octocrab, ReqwestClientConfig, params};
 use serde::Deserialize;
-use serde_json::Value;
-use std::process::Command;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::runtime::Runtime;
 
-#[derive(Debug, Clone, Deserialize, Default)]
-pub struct Author {
-    #[serde(default)]
-    pub login: String,
+pub struct GitHub {
+    rt: Runtime,
+    queries: Octocrab,
+    /// For GraphQL mutations. Neither this nor `rest` retries failed requests:
+    /// if a merge went through but the response got lost, trying again would
+    /// report that it can't be merged.
+    mutations: Octocrab,
+    rest: Octocrab,
+    owner: String,
+    name: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct Label {
-    pub name: String,
-    #[serde(default)]
-    pub color: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PullRequest {
-    pub number: u64,
-    pub title: String,
-    #[serde(default)]
-    pub author: Option<Author>,
-    pub state: String,
-    #[serde(default)]
-    pub is_draft: bool,
-    #[serde(default)]
-    pub head_ref_name: String,
-    #[serde(default)]
-    pub base_ref_name: String,
-    pub updated_at: String,
-    #[serde(default)]
-    pub review_decision: Option<String>,
-    #[serde(default)]
-    pub status_check_rollup: Option<Vec<Value>>,
-    #[serde(default)]
-    pub mergeable: Option<String>,
-    pub url: String,
-    #[serde(default)]
-    pub labels: Vec<Label>,
-    #[serde(default)]
-    pub additions: u64,
-    #[serde(default)]
-    pub deletions: u64,
-    #[serde(default)]
-    pub body: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct Issue {
-    pub number: u64,
-    pub title: String,
-    pub author: Option<Author>,
-    pub state: String,
-    pub updated_at: String,
-    pub url: String,
-    pub labels: Vec<Label>,
-    pub assignees: Vec<Author>,
-    pub comment_count: u64,
-    pub body: String,
-}
-
-pub fn author_login(a: &Option<Author>) -> &str {
-    a.as_ref().map(|a| a.login.as_str()).unwrap_or("ghost")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Checks {
-    None,
-    Pending,
-    Passing,
-    Failing,
-}
-
-impl PullRequest {
-    /// Summarise the status check rollup into a single state.
-    pub fn checks(&self) -> Checks {
-        let Some(items) = &self.status_check_rollup else {
-            return Checks::None;
-        };
-        if items.is_empty() {
-            return Checks::None;
-        }
-        let mut pending = false;
-        for item in items {
-            let s = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("");
-            // CheckRun: status + conclusion. StatusContext: state.
-            let outcome = if item.get("conclusion").is_some() || item.get("status").is_some() {
-                if s("status") != "COMPLETED" {
-                    "PENDING"
-                } else {
-                    s("conclusion")
-                }
-            } else {
-                s("state")
-            };
-            match outcome {
-                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED"
-                | "STARTUP_FAILURE" => return Checks::Failing,
-                "PENDING" | "EXPECTED" | "" => pending = true,
-                _ => {}
-            }
-        }
-        if pending {
-            Checks::Pending
-        } else {
-            Checks::Passing
-        }
+// Review decision, CI rollup and mergeability are by far the most expensive
+// fields for GitHub to compute (10s+ and intermittent 502s for 200 merged
+// PRs on a busy repo), and only really matter for PRs that are still open.
+const PRS: &str = "query($owner: String!, $name: String!, $after: String, $states: [PullRequestState!], $open: Boolean!) {
+  repository(owner: $owner, name: $name) {
+    items: pullRequests(first: 100, after: $after, states: $states, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes {
+        number title state isDraft headRefName baseRefName isCrossRepository updatedAt url body additions deletions
+        author { login }
+        labels(first: 20) { nodes { name color } }
+        reviewDecision @include(if: $open)
+        mergeable @include(if: $open)
+        commits(last: 1) @include(if: $open) { nodes { commit { statusCheckRollup { state } } } }
+      }
+      pageInfo { hasNextPage endCursor }
     }
-}
+  }
+}";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MergeMethod {
-    Merge,
-    Squash,
-    Rebase,
-}
-
-impl MergeMethod {
-    fn flag(self) -> &'static str {
-        match self {
-            MergeMethod::Merge => "--merge",
-            MergeMethod::Squash => "--squash",
-            MergeMethod::Rebase => "--rebase",
-        }
+const ISSUES: &str = "query($owner: String!, $name: String!, $after: String, $states: [IssueState!]) {
+  repository(owner: $owner, name: $name) {
+    items: issues(first: 100, after: $after, states: $states, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes {
+        number title state updatedAt url body
+        author { login }
+        labels(first: 20) { nodes { name color } }
+        assignees(first: 10) { nodes { login } }
+        comments { totalCount }
+      }
+      pageInfo { hasNextPage endCursor }
     }
-    pub fn verb(self) -> &'static str {
-        match self {
-            MergeMethod::Merge => "Merged",
-            MergeMethod::Squash => "Squash-merged",
-            MergeMethod::Rebase => "Rebase-merged",
-        }
-    }
-}
+  }
+}";
 
-fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd
-        .output()
-        .with_context(|| format!("failed to run {:?}", cmd.get_program()))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("{}", err.trim());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
+const BEHIND: &str = "query($owner: String!, $name: String!, $number: Int!, $head: String!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) { id baseRef { compare(headRef: $head) { behindBy } } }
+  }
+}";
 
-/// Parse `owner/repo` out of a GitHub remote URL (ssh, scp-style or https).
-fn parse_github_url(url: &str) -> Option<String> {
-    let url = url.trim();
-    let rest = url
-        .strip_prefix("git@github.com:")
-        .or_else(|| url.split_once("github.com/").map(|(_, r)| r))
-        .or_else(|| url.split_once("github.com:").map(|(_, r)| r))?;
-    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
-    let mut parts = rest.splitn(3, '/');
-    let owner = parts.next().filter(|s| !s.is_empty())?;
-    let repo = parts.next().filter(|s| !s.is_empty())?;
-    Some(format!("{owner}/{repo}"))
-}
-
-/// Work out which GitHub repo to talk to. Prefers the `upstream` remote, then
-/// `origin`, then any other GitHub remote, then whatever `gh` thinks.
-pub fn detect_repo() -> Result<String> {
-    let remotes = run(Command::new("git").arg("remote")).unwrap_or_default();
-    let mut names: Vec<&str> = remotes
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let rank = |n: &str| match n {
-        "upstream" => 0,
-        "origin" => 1,
-        _ => 2,
-    };
-    names.sort_by_key(|n| rank(n));
-    for name in names {
-        if let Ok(url) = run(Command::new("git").args(["remote", "get-url", name]))
-            && let Some(repo) = parse_github_url(&url)
-        {
-            return Ok(repo);
-        }
-    }
-    run(Command::new("gh").args([
-        "repo",
-        "view",
-        "--json",
-        "nameWithOwner",
-        "-q",
-        ".nameWithOwner",
-    ]))
-    .map(|s| s.trim().to_string())
-    .map_err(|_| {
-        anyhow!("no GitHub remote found for the current directory (try --repo owner/name)")
-    })
-}
-
-const LIMIT: &str = "200";
-
-pub fn list_prs(repo: &str, state: &str) -> Result<Vec<PullRequest>> {
-    let mut fields = String::from(
-        "number,title,author,state,isDraft,headRefName,baseRefName,updatedAt,url,labels,\
-         additions,deletions,body",
-    );
-    // Review decision, CI rollup and mergeability are by far the most expensive
-    // fields for GitHub to compute (10s+ and intermittent 502s for 200 merged
-    // PRs on a busy repo), and only really matter for PRs that are still open.
-    if state == "open" {
-        fields.push_str(",reviewDecision,statusCheckRollup,mergeable");
-    }
-    let out = run(Command::new("gh").args([
-        "pr", "list", "-R", repo, "--state", state, "--limit", LIMIT, "--json", &fields,
-    ]))?;
-    serde_json::from_str(&out).context("parsing gh pr list output")
-}
-
-// Issues are fetched via GraphQL rather than `gh issue list` because the
-// latter can only report comment counts by downloading every comment body,
-// which is very slow on busy repos.
+const REBASE: &str = "mutation($id: ID!) {
+  updatePullRequestBranch(input: {pullRequestId: $id, updateMethod: REBASE}) { clientMutationId }
+}";
 
 #[derive(Deserialize)]
 struct Nodes<T> {
     nodes: Vec<T>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Count {
-    total_count: u64,
 }
 
 #[derive(Deserialize)]
@@ -242,336 +84,491 @@ struct PageInfo {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IssueNode {
-    number: u64,
-    title: String,
-    author: Option<Author>,
-    state: String,
-    updated_at: String,
-    url: String,
-    #[serde(default)]
-    body: String,
-    labels: Nodes<Label>,
-    assignees: Nodes<Author>,
-    comments: Count,
+struct Page<T> {
+    nodes: Vec<T>,
+    page_info: PageInfo,
+}
+
+#[derive(Deserialize)]
+struct Login {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct LabelNode {
+    name: String,
+    color: String,
+}
+
+#[derive(Deserialize)]
+struct CommitNode {
+    commit: Commit,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct IssuePage {
-    nodes: Vec<IssueNode>,
-    page_info: PageInfo,
+struct Commit {
+    status_check_rollup: Option<Rollup>,
 }
 
-fn issue_query(states: &str) -> String {
-    format!(
-        "query($owner: String!, $name: String!, $after: String) {{
-  repository(owner: $owner, name: $name) {{
-    issues(first: 100, after: $after, states: [{states}], orderBy: {{field: CREATED_AT, direction: DESC}}) {{
-      nodes {{
-        number title state updatedAt url body
-        author {{ login }}
-        labels(first: 20) {{ nodes {{ name color }} }}
-        assignees(first: 10) {{ nodes {{ login }} }}
-        comments {{ totalCount }}
-      }}
-      pageInfo {{ hasNextPage endCursor }}
-    }}
-  }}
-}}"
-    )
+#[derive(Deserialize)]
+struct Rollup {
+    state: String,
 }
 
-/// Parse one page of the issues GraphQL response, returning the issues and the
-/// cursor for the next page (if there is one).
-fn parse_issue_page(out: &str) -> Result<(Vec<Issue>, Option<String>)> {
-    let v: Value = serde_json::from_str(out).context("parsing GraphQL response")?;
-    if let Some(errs) = v.get("errors") {
-        bail!("GraphQL error: {errs}");
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PrNode {
+    number: u64,
+    title: String,
+    state: String,
+    is_draft: bool,
+    head_ref_name: String,
+    base_ref_name: String,
+    is_cross_repository: bool,
+    updated_at: String,
+    url: String,
+    body: String,
+    additions: u64,
+    deletions: u64,
+    author: Option<Login>,
+    labels: Option<Nodes<LabelNode>>,
+    review_decision: Option<String>,
+    mergeable: Option<String>,
+    commits: Option<Nodes<CommitNode>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Count {
+    total_count: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueNode {
+    number: u64,
+    title: String,
+    author: Option<Login>,
+    state: String,
+    updated_at: String,
+    url: String,
+    body: String,
+    labels: Option<Nodes<LabelNode>>,
+    assignees: Nodes<Login>,
+    comments: Count,
+}
+
+fn author(l: Login) -> Author {
+    Author { login: l.login }
+}
+
+fn labels(l: Option<Nodes<LabelNode>>) -> Vec<Label> {
+    l.into_iter()
+        .flat_map(|l| l.nodes)
+        .map(|l| Label {
+            name: l.name,
+            color: l.color,
+        })
+        .collect()
+}
+
+fn checks(state: Option<&str>) -> Checks {
+    match state {
+        None => Checks::None,
+        Some("SUCCESS") => Checks::Passing,
+        Some("FAILURE" | "ERROR") => Checks::Failing,
+        Some(_) => Checks::Pending,
     }
-    let page: IssuePage = serde_json::from_value(v["data"]["repository"]["issues"].clone())
-        .context("parsing issues from GraphQL response")?;
-    let issues = page
-        .nodes
-        .into_iter()
-        .map(|n| Issue {
+}
+
+impl From<PrNode> for PullRequest {
+    fn from(n: PrNode) -> Self {
+        let rollup = n
+            .commits
+            .and_then(|c| c.nodes.into_iter().next())
+            .and_then(|c| c.commit.status_check_rollup);
+        PullRequest {
             number: n.number,
             title: n.title,
-            author: n.author,
+            author: n.author.map(author),
+            state: n.state,
+            is_draft: n.is_draft,
+            head_ref_name: n.head_ref_name,
+            base_ref_name: n.base_ref_name,
+            is_cross_repository: n.is_cross_repository,
+            updated_at: n.updated_at,
+            review_decision: n.review_decision,
+            checks: checks(rollup.as_ref().map(|r| r.state.as_str())),
+            mergeable: n.mergeable,
+            url: n.url,
+            labels: labels(n.labels),
+            additions: n.additions,
+            deletions: n.deletions,
+            body: n.body,
+        }
+    }
+}
+
+impl From<IssueNode> for Issue {
+    fn from(n: IssueNode) -> Self {
+        Issue {
+            number: n.number,
+            title: n.title,
+            author: n.author.map(author),
             state: n.state,
             updated_at: n.updated_at,
             url: n.url,
-            labels: n.labels.nodes,
-            assignees: n.assignees.nodes,
+            labels: labels(n.labels),
+            assignees: n.assignees.nodes.into_iter().map(author).collect(),
             comment_count: n.comments.total_count,
             body: n.body,
-        })
-        .collect();
-    let next = if page.page_info.has_next_page {
-        page.page_info.end_cursor
-    } else {
-        None
-    };
-    Ok((issues, next))
-}
-
-pub fn list_issues(repo: &str, state: &str) -> Result<Vec<Issue>> {
-    let (owner, name) = repo
-        .split_once('/')
-        .ok_or_else(|| anyhow!("repo must be owner/name, got {repo}"))?;
-    let states = match state {
-        "open" => "OPEN",
-        "closed" => "CLOSED",
-        _ => "OPEN, CLOSED",
-    };
-    let query = issue_query(states);
-    let limit: usize = LIMIT.parse().unwrap_or(200);
-
-    let mut issues = vec![];
-    let mut after: Option<String> = None;
-    while issues.len() < limit {
-        let mut cmd = Command::new("gh");
-        cmd.args(["api", "graphql", "-f"])
-            .arg(format!("query={query}"))
-            .args([
-                "-F",
-                &format!("owner={owner}"),
-                "-F",
-                &format!("name={name}"),
-            ]);
-        if let Some(a) = &after {
-            cmd.args(["-f", &format!("after={a}")]);
-        }
-        let (page, next) = parse_issue_page(&run(&mut cmd)?)?;
-        issues.extend(page);
-        match next {
-            Some(cursor) => after = Some(cursor),
-            None => break,
         }
     }
-    issues.truncate(limit);
-    Ok(issues)
 }
 
-pub fn merge_pr(repo: &str, number: u64, method: MergeMethod) -> Result<()> {
-    run(Command::new("gh").args([
-        "pr",
-        "merge",
-        &number.to_string(),
-        "-R",
-        repo,
-        method.flag(),
-    ]))?;
-    Ok(())
+/// octocrab's own messages are either just "GitHub" or come with a backtrace.
+fn explain(e: octocrab::Error) -> anyhow::Error {
+    match e {
+        octocrab::Error::GitHub { source, .. } => {
+            let mut msg = source.message.clone();
+            for e in source.errors.iter().flatten() {
+                if let Some(m) = e.get("message").and_then(Value::as_str).or(e.as_str()) {
+                    msg.push_str(&format!("; {m}"));
+                }
+            }
+            if source.status_code.as_u16() == 401 {
+                msg.push_str(" (check GITHUB_TOKEN, or log in again with `gh auth login`)");
+            }
+            anyhow!(msg)
+        }
+        octocrab::Error::Graphql { source, .. } => {
+            let msgs: Vec<_> = source.0.into_iter().map(|e| e.message).collect();
+            anyhow!(msgs.join("; "))
+        }
+        octocrab::Error::Service { source, .. } => {
+            let mut msg = source.to_string();
+            let mut cause = source.source();
+            while let Some(c) = cause {
+                msg.push_str(&format!(": {c}"));
+                cause = c.source();
+            }
+            anyhow!("could not reach GitHub: {msg}")
+        }
+        e => e.into(),
+    }
 }
 
-/// Bring a PR's branch up to date by rebasing it onto its base branch.
-pub fn rebase_pr(repo: &str, number: u64) -> Result<()> {
-    run(Command::new("gh").args([
-        "pr",
-        "update-branch",
-        &number.to_string(),
-        "-R",
-        repo,
-        "--rebase",
-    ]))?;
-    Ok(())
+impl GitHub {
+    pub fn new(repo: &Repo, token: Option<Token>) -> Result<Self> {
+        let token = token.ok_or_else(|| {
+            anyhow!(
+                "no GitHub token found for {} (log in with `gh auth login`, or set {})",
+                repo.host,
+                if repo.host == "github.com" {
+                    "GITHUB_TOKEN"
+                } else {
+                    "GH_HOST and GH_ENTERPRISE_TOKEN"
+                }
+            )
+        })?;
+        let host = &repo.host;
+        let (rest, graphql) = if host == "github.com" || host.ends_with(".ghe.com") {
+            let api = format!("https://api.{host}");
+            (api.clone(), api)
+        } else {
+            // GitHub Enterprise Server
+            (
+                format!("https://{host}/api/v3"),
+                format!("https://{host}/api"),
+            )
+        };
+        Self::with_urls(&repo.path, &token.secret, &rest, &graphql)
+    }
+
+    fn with_urls(path: &str, token: &str, rest: &str, graphql: &str) -> Result<Self> {
+        let (owner, name) = path
+            .split_once('/')
+            .ok_or_else(|| anyhow!("repo must be owner/name, got {path}"))?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let client = |url: &str, retry: RetryConfig| -> Result<Octocrab> {
+            // Building the client spawns a task, so it needs the runtime.
+            let _guard = rt.enter();
+            Octocrab::builder()
+                .base_uri(url)
+                .and_then(|b| {
+                    b.personal_token(token)
+                        .set_connect_timeout(Some(Duration::from_secs(10)))
+                        .set_read_timeout(Some(Duration::from_secs(60)))
+                        .add_retry_config(retry)
+                        // unlike the default client, reqwest supports proxies
+                        .build_with_reqwest(ReqwestClientConfig::Default)
+                })
+                .map_err(explain)
+        };
+        Ok(GitHub {
+            queries: client(graphql, RetryConfig::Simple(3))?,
+            mutations: client(graphql, RetryConfig::None)?,
+            rest: client(rest, RetryConfig::None)?,
+            rt,
+            owner: owner.into(),
+            name: name.into(),
+        })
+    }
+
+    /// Run a query with `$owner` and `$name` filled in.
+    fn query(&self, query: &str, mut variables: Value) -> Result<Value> {
+        variables["owner"] = json!(self.owner);
+        variables["name"] = json!(self.name);
+        self.send(&self.queries, query, variables)
+    }
+
+    fn send(&self, client: &Octocrab, query: &str, variables: Value) -> Result<Value> {
+        let payload = json!({"query": query, "variables": variables});
+        self.rt.block_on(client.graphql(&payload)).map_err(explain)
+    }
+
+    fn list<N: DeserializeOwned, T: From<N>>(
+        &self,
+        query: &str,
+        mut variables: Value,
+    ) -> Result<Vec<T>> {
+        paginate(|after| {
+            variables["after"] = json!(after);
+            let data = self.query(query, variables.clone())?;
+            let page: Page<N> = serde_json::from_value(data["repository"]["items"].clone())
+                .context("unexpected response from GitHub")?;
+            let next = page
+                .page_info
+                .end_cursor
+                .filter(|_| page.page_info.has_next_page);
+            Ok((page.nodes.into_iter().map(T::from).collect(), next))
+        })
+    }
+}
+
+impl Forge for GitHub {
+    fn list_prs(&self, state: &str) -> Result<Vec<PullRequest>> {
+        let states: &[&str] = match state {
+            "open" => &["OPEN"],
+            "merged" => &["MERGED"],
+            "closed" => &["CLOSED", "MERGED"],
+            _ => &["OPEN", "CLOSED", "MERGED"],
+        };
+        self.list::<PrNode, _>(PRS, json!({"states": states, "open": state == "open"}))
+    }
+
+    fn list_issues(&self, state: &str) -> Result<Vec<Issue>> {
+        let states: &[&str] = match state {
+            "open" => &["OPEN"],
+            "closed" => &["CLOSED"],
+            _ => &["OPEN", "CLOSED"],
+        };
+        self.list::<IssueNode, _>(ISSUES, json!({"states": states}))
+    }
+
+    fn merge_pr(&self, number: u64, method: MergeMethod) -> Result<()> {
+        let method = match method {
+            MergeMethod::Merge => params::pulls::MergeMethod::Merge,
+            MergeMethod::Squash => params::pulls::MergeMethod::Squash,
+            MergeMethod::Rebase => params::pulls::MergeMethod::Rebase,
+        };
+        self.rt
+            .block_on(
+                self.rest
+                    .pulls(&self.owner, &self.name)
+                    .merge(number)
+                    .method(method)
+                    .send(),
+            )
+            .map_err(explain)?;
+        Ok(())
+    }
+
+    fn rebase_pr(&self, number: u64) -> Result<()> {
+        let head = Kind::GitHub.head_ref(number);
+        let data = self.query(BEHIND, json!({"number": number, "head": head}))?;
+        let pr = &data["repository"]["pullRequest"];
+        // GitHub reports an error if there's nothing to do; we don't mind.
+        if pr["baseRef"]["compare"]["behindBy"] == 0 {
+            return Ok(());
+        }
+        self.send(&self.mutations, REBASE, json!({"id": pr["id"]}))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::author_login;
+    use crate::mock::Server;
 
-    #[test]
-    fn parses_remote_urls() {
-        for u in [
-            "git@github.com:owner/repo.git",
-            "ssh://git@github.com/owner/repo.git",
-            "https://github.com/owner/repo",
-            "https://github.com/owner/repo.git/",
-        ] {
-            assert_eq!(parse_github_url(u).as_deref(), Some("owner/repo"), "{u}");
-        }
-        assert_eq!(parse_github_url("git@gitlab.com:owner/repo.git"), None);
+    fn connect(server: &Server) -> GitHub {
+        GitHub::with_urls("o/r", "t0k", &server.url, &format!("{}/gql", server.url)).unwrap()
     }
 
-    fn pr_with_rollup(rollup: Option<Value>) -> PullRequest {
-        let mut v = serde_json::json!({
-            "number": 1,
-            "title": "t",
-            "state": "OPEN",
-            "updatedAt": "2026-01-01T00:00:00Z",
-            "url": "https://github.com/o/r/pull/1",
-        });
-        if let Some(r) = rollup {
-            v["statusCheckRollup"] = r;
-        }
-        serde_json::from_value(v).unwrap()
-    }
-
-    #[test]
-    fn parses_more_remote_url_shapes() {
-        assert_eq!(
-            parse_github_url("  ssh://git@github.com:owner/repo.git\n").as_deref(),
-            Some("owner/repo")
-        );
-        assert_eq!(
-            parse_github_url("https://github.com/owner/repo/tree/main").as_deref(),
-            Some("owner/repo")
-        );
-        assert_eq!(parse_github_url("https://github.com/owner"), None);
-        assert_eq!(parse_github_url("https://github.com//repo"), None);
-        assert_eq!(parse_github_url(""), None);
-    }
-
-    #[test]
-    fn pr_deserialises_with_defaults() {
-        let pr = pr_with_rollup(None);
-        assert_eq!(pr.number, 1);
-        assert!(!pr.is_draft);
-        assert!(pr.author.is_none());
-        assert!(pr.labels.is_empty());
-        assert_eq!((pr.additions, pr.deletions), (0, 0));
-        assert_eq!(pr.body, "");
-    }
-
-    #[test]
-    fn author_login_falls_back_to_ghost() {
-        assert_eq!(author_login(&None), "ghost");
-        let a = Some(Author {
-            login: "octocat".into(),
-        });
-        assert_eq!(author_login(&a), "octocat");
-    }
-
-    #[test]
-    fn checks_rollup_summary() {
-        use serde_json::json;
-        let cases = [
-            (None, Checks::None),
-            (Some(json!([])), Checks::None),
-            (
-                Some(json!([{"status": "COMPLETED", "conclusion": "SUCCESS"}])),
-                Checks::Passing,
-            ),
-            (
-                Some(
-                    json!([{"status": "COMPLETED", "conclusion": "SKIPPED"}, {"state": "SUCCESS"}]),
-                ),
-                Checks::Passing,
-            ),
-            (
-                Some(json!([{"status": "IN_PROGRESS", "conclusion": null}])),
-                Checks::Pending,
-            ),
-            (Some(json!([{"state": "PENDING"}])), Checks::Pending),
-            (Some(json!([{"state": "EXPECTED"}])), Checks::Pending),
-            (Some(json!([{}])), Checks::Pending),
-            (
-                Some(
-                    json!([{"status": "IN_PROGRESS"}, {"status": "COMPLETED", "conclusion": "FAILURE"}]),
-                ),
-                Checks::Failing,
-            ),
-            (Some(json!([{"state": "ERROR"}])), Checks::Failing),
-            (
-                Some(json!([{"status": "COMPLETED", "conclusion": "TIMED_OUT"}])),
-                Checks::Failing,
-            ),
-            (
-                Some(json!([{"status": "COMPLETED", "conclusion": "CANCELLED"}])),
-                Checks::Failing,
-            ),
-            (
-                Some(json!([{"status": "COMPLETED", "conclusion": "ACTION_REQUIRED"}])),
-                Checks::Failing,
-            ),
-            (
-                Some(json!([{"status": "COMPLETED", "conclusion": "STARTUP_FAILURE"}])),
-                Checks::Failing,
-            ),
-        ];
-        for (rollup, want) in cases {
-            let desc = format!("{rollup:?}");
-            assert_eq!(pr_with_rollup(rollup).checks(), want, "{desc}");
-        }
-    }
-
-    #[test]
-    fn merge_method_flags_and_verbs() {
-        assert_eq!(MergeMethod::Merge.flag(), "--merge");
-        assert_eq!(MergeMethod::Squash.flag(), "--squash");
-        assert_eq!(MergeMethod::Rebase.flag(), "--rebase");
-        assert_eq!(MergeMethod::Merge.verb(), "Merged");
-        assert_eq!(MergeMethod::Squash.verb(), "Squash-merged");
-        assert_eq!(MergeMethod::Rebase.verb(), "Rebase-merged");
-    }
-
-    #[test]
-    fn issue_query_includes_states() {
-        let q = issue_query("OPEN, CLOSED");
-        assert!(q.contains("states: [OPEN, CLOSED]"), "{q}");
-        assert!(q.contains("pageInfo { hasNextPage endCursor }"));
-    }
-
-    fn issue_page(has_next: bool, cursor: Option<&str>) -> String {
-        serde_json::json!({
-            "data": {"repository": {"issues": {
-                "nodes": [{
-                    "number": 7,
-                    "title": "Bug",
-                    "author": {"login": "alice"},
-                    "state": "OPEN",
-                    "updatedAt": "2026-01-01T00:00:00Z",
-                    "url": "https://github.com/o/r/issues/7",
-                    "labels": {"nodes": [{"name": "bug", "color": "d73a4a"}]},
-                    "assignees": {"nodes": [{"login": "bob"}]},
-                    "comments": {"totalCount": 3}
-                }],
-                "pageInfo": {"hasNextPage": has_next, "endCursor": cursor}
-            }}}
+    fn pr(number: u64) -> Value {
+        json!({
+            "number": number, "title": "t", "state": "OPEN", "isDraft": true,
+            "headRefName": "feat", "baseRefName": "main", "isCrossRepository": true,
+            "updatedAt": "2026-01-01T00:00:00Z", "url": "https://github.com/o/r/pull/1",
+            "body": "b", "additions": 3, "deletions": 4,
+            "author": {"login": "alice"},
+            "labels": {"nodes": [{"name": "bug", "color": "d73a4a"}]},
+            "reviewDecision": "APPROVED", "mergeable": "MERGEABLE",
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]},
         })
-        .to_string()
+    }
+
+    fn page(nodes: Vec<Value>, next: Option<&str>) -> Value {
+        json!({"data": {"repository": {"items": {
+            "nodes": nodes,
+            "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next},
+        }}}})
     }
 
     #[test]
-    fn parses_issue_page() {
-        let (issues, next) = parse_issue_page(&issue_page(false, Some("abc"))).unwrap();
-        assert_eq!(next, None);
-        assert_eq!(issues.len(), 1);
-        let i = &issues[0];
-        assert_eq!(i.number, 7);
-        assert_eq!(author_login(&i.author), "alice");
-        assert_eq!(i.labels[0].name, "bug");
-        assert_eq!(i.labels[0].color, "d73a4a");
-        assert_eq!(i.assignees[0].login, "bob");
-        assert_eq!(i.comment_count, 3);
-        assert_eq!(i.body, "");
+    fn lists_prs_across_pages() {
+        let server = Server::start(vec![
+            (200, page(vec![pr(2)], Some("cur"))),
+            (200, page(vec![pr(1)], None)),
+        ]);
+        let prs = connect(&server).list_prs("open").unwrap();
+        assert_eq!(prs.iter().map(|p| p.number).collect::<Vec<_>>(), [2, 1]);
+        let p = &prs[0];
+        assert_eq!(author_login(&p.author), "alice");
+        assert_eq!(p.labels[0].name, "bug");
+        assert_eq!(p.checks, Checks::Failing);
+        assert_eq!(p.review_decision.as_deref(), Some("APPROVED"));
+        assert!(p.is_draft && p.is_cross_repository);
 
-        let (_, next) = parse_issue_page(&issue_page(true, Some("abc"))).unwrap();
-        assert_eq!(next.as_deref(), Some("abc"));
+        let reqs = server.requests();
+        assert_eq!(reqs[0].line, "POST /gql/graphql");
+        assert!(reqs[0].headers.contains("authorization: Bearer t0k"));
+        let vars = |i: usize| reqs[i].json()["variables"].clone();
+        assert_eq!(
+            vars(0),
+            json!({"owner": "o", "name": "r", "after": null, "states": ["OPEN"], "open": true})
+        );
+        assert_eq!(vars(1)["after"], "cur");
     }
 
     #[test]
-    fn issue_page_errors() {
-        let err = parse_issue_page(r#"{"errors": [{"message": "nope"}]}"#).unwrap_err();
-        assert!(err.to_string().contains("GraphQL error"), "{err}");
-        assert!(parse_issue_page("not json").is_err());
-        assert!(parse_issue_page(r#"{"data": {"repository": null}}"#).is_err());
+    fn pr_without_the_expensive_fields() {
+        let mut v = pr(1);
+        for k in ["reviewDecision", "mergeable", "commits"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        v["author"] = Value::Null;
+        let p: PullRequest = serde_json::from_value::<PrNode>(v).unwrap().into();
+        assert_eq!(p.checks, Checks::None);
+        assert!(p.author.is_none() && p.mergeable.is_none());
     }
 
     #[test]
-    fn run_reports_stdout_and_stderr() {
-        let out = run(Command::new("sh").args(["-c", "echo hi"])).unwrap();
-        assert_eq!(out, "hi\n");
-        let err = run(Command::new("sh").args(["-c", "echo boom >&2; exit 1"])).unwrap_err();
-        assert_eq!(err.to_string(), "boom");
-        assert!(run(&mut Command::new("/nonexistent/binary")).is_err());
+    fn lists_issues() {
+        let server = Server::start(vec![(
+            200,
+            page(
+                vec![json!({
+                    "number": 7, "title": "Bug", "author": {"login": "alice"}, "state": "OPEN",
+                    "updatedAt": "2026-01-01T00:00:00Z", "url": "u", "body": "",
+                    "labels": {"nodes": []}, "assignees": {"nodes": [{"login": "bob"}]},
+                    "comments": {"totalCount": 3},
+                })],
+                None,
+            ),
+        )]);
+        let issues = connect(&server).list_issues("all").unwrap();
+        assert_eq!(issues[0].number, 7);
+        assert_eq!(issues[0].assignees[0].login, "bob");
+        assert_eq!(issues[0].comment_count, 3);
+        assert_eq!(
+            server.requests()[0].json()["variables"]["states"],
+            json!(["OPEN", "CLOSED"])
+        );
     }
 
     #[test]
-    fn list_issues_rejects_bad_repo() {
-        let err = list_issues("no-slash", "open").unwrap_err();
-        assert!(err.to_string().contains("owner/name"), "{err}");
+    fn reports_api_errors() {
+        let server = Server::start(vec![
+            (200, json!({"errors": [{"message": "nope"}]})),
+            (200, json!({"data": {"repository": null}})),
+            (401, json!({"message": "Bad credentials"})),
+            (405, json!({"message": "Pull Request is not mergeable"})),
+        ]);
+        let gh = connect(&server);
+        let err = |r: Result<Vec<Issue>>| r.unwrap_err().to_string();
+        assert_eq!(err(gh.list_issues("open")), "nope");
+        assert!(err(gh.list_issues("open")).contains("unexpected response"));
+        assert!(err(gh.list_issues("open")).starts_with("Bad credentials (check"));
+        let e = gh.merge_pr(1, MergeMethod::Merge).unwrap_err();
+        assert_eq!(e.to_string(), "Pull Request is not mergeable");
+    }
+
+    #[test]
+    fn merges() {
+        let server = Server::start(vec![(
+            200,
+            json!({"sha": "abc", "merged": true, "message": "ok"}),
+        )]);
+        connect(&server).merge_pr(5, MergeMethod::Squash).unwrap();
+        let reqs = server.requests();
+        assert_eq!(reqs[0].line, "PUT /repos/o/r/pulls/5/merge");
+        assert_eq!(reqs[0].json(), json!({"merge_method": "squash"}));
+    }
+
+    #[test]
+    fn rebases_only_when_behind() {
+        let behind = |n: u64| {
+            json!({"data": {"repository": {"pullRequest": {
+                "id": "PR_1", "baseRef": {"compare": {"behindBy": n}},
+            }}}})
+        };
+        let server = Server::start(vec![
+            (200, behind(0)),
+            (200, behind(2)),
+            (
+                200,
+                json!({"data": {"updatePullRequestBranch": {"clientMutationId": null}}}),
+            ),
+        ]);
+        let gh = connect(&server);
+        gh.rebase_pr(5).unwrap();
+        gh.rebase_pr(5).unwrap();
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].json()["variables"]["head"], "refs/pull/5/head");
+        assert!(reqs[2].json()["query"].as_str().unwrap().contains("REBASE"));
+        assert_eq!(reqs[2].json()["variables"], json!({"id": "PR_1"}));
+    }
+
+    #[test]
+    fn only_queries_are_retried() {
+        let oops = || (502, json!({"message": "Bad Gateway"}));
+        let server = Server::start(vec![oops(), (200, page(vec![pr(1)], None))]);
+        assert_eq!(connect(&server).list_prs("open").unwrap().len(), 1);
+
+        let server = Server::start(vec![oops(), oops()]);
+        let gh = connect(&server);
+        gh.merge_pr(5, MergeMethod::Merge).unwrap_err();
+        assert_eq!(server.requests().len(), 1);
+        gh.send(&gh.mutations, REBASE, json!({})).unwrap_err();
+        assert_eq!(server.requests().len(), 2);
+    }
+
+    #[test]
+    fn needs_a_token() {
+        let repo = Repo {
+            kind: Kind::GitHub,
+            host: "github.com".into(),
+            path: "o/r".into(),
+        };
+        let err = GitHub::new(&repo, None).err().unwrap().to_string();
+        assert!(err.contains("gh auth login"), "{err}");
     }
 }

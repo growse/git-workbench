@@ -1,7 +1,7 @@
 //! Rendering.
 
 use crate::app::{Action, App, ISSUE_STATES, Mode, PR_STATES, Tab};
-use crate::github::{Checks, Issue, Label, PullRequest, author_login};
+use crate::forge::{Checks, Issue, Kind, Label, MergeMethod, PullRequest, author_login};
 use crate::markdown::{self, wrap};
 use crate::theme::*;
 use chrono::{DateTime, Utc};
@@ -60,8 +60,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             action,
             targets,
             warnings,
-        } => draw_confirm_popup(f, *action, targets, warnings),
-        Mode::Help => draw_help(f),
+        } => draw_confirm_popup(f, app.repo.kind, *action, targets, warnings),
+        Mode::Help => draw_help(f, app.repo.kind),
         _ => {}
     }
 }
@@ -85,7 +85,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         }
         let prs = prs
             .iter()
-            .map(|n| format!("#{n}"))
+            .map(|n| format!("{}{n}", app.repo.kind.sigil()))
             .collect::<Vec<_>>()
             .join(" ");
         right.push(Span::styled(
@@ -100,7 +100,7 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         ));
     }
     right.push(Span::styled(
-        format!(" {} ", app.repo),
+        format!(" {} ", app.repo.path),
         Style::new().fg(TEXT).bg(SURFACE).bold(),
     ));
     f.render_widget(
@@ -109,7 +109,25 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+/// Below this width the tabs need the space more than the icon does.
+const MIN_ICON_WIDTH: u16 = 76;
+
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
+    let mut area = area;
+    if area.width >= MIN_ICON_WIDTH {
+        let [icon, rest] =
+            Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(area);
+        let color = match app.repo.kind {
+            Kind::GitHub => TEXT,
+            Kind::GitLab => PEACH,
+        };
+        let lines = app.repo.kind.icon().map(|l| Line::raw(format!(" {l} ")));
+        f.render_widget(
+            Paragraph::new(lines.to_vec()).style(Style::new().fg(color).bold()),
+            icon,
+        );
+        area = rest;
+    }
     let spin = SPINNER[app.tick % SPINNER.len()];
     let count = |n: usize, total: usize, loading: bool| {
         if loading {
@@ -146,7 +164,7 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
 
     let mut spans = vec![Span::raw(" ")];
     spans.extend(pill(
-        "Pull Requests",
+        app.repo.kind.heading(),
         count(app.visible_prs().len(), app.prs.len(), app.loading_prs),
         PR_STATES[app.pr_state],
         app.tab == Tab::Prs,
@@ -243,6 +261,7 @@ fn highlight() -> Style {
 }
 
 fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
+    let kind = app.repo.kind;
     let wide = area.width >= 120;
     let rows: Vec<Row> = app
         .visible_prs()
@@ -257,7 +276,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
             let mut cells = vec![
                 mark_cell(marked),
                 Cell::from(Span::styled(
-                    format!("#{}", pr.number),
+                    format!("{}{}", kind.sigil(), pr.number),
                     Style::new().fg(OVERLAY),
                 )),
                 Cell::from(Line::from(title)),
@@ -266,9 +285,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                     Style::new().fg(PEACH),
                 )),
                 Cell::from(Span::styled(state, Style::new().fg(color))),
-                Cell::from(
-                    Line::from(checks_span(pr.checks(), false)).alignment(Alignment::Center),
-                ),
+                Cell::from(Line::from(checks_span(pr.checks, false)).alignment(Alignment::Center)),
             ];
             if wide {
                 cells.push(Cell::from(review_span(
@@ -307,7 +324,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     let len = rows.len();
     let table = Table::new(rows, widths)
         .header(header_row(&headers))
-        .block(table_block("Pull Requests", app.marked_prs.len()))
+        .block(table_block(kind.heading(), app.marked_prs.len()))
         .row_highlight_style(highlight())
         .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)))
         .column_spacing(if wide { 2 } else { 1 });
@@ -321,8 +338,8 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
         sel,
         app.loading_prs,
         app.tick,
-        "No pull requests",
-        "Loading pull requests…",
+        &format!("No {}s", kind.long()),
+        &format!("Loading {}s…", kind.long()),
     );
 }
 
@@ -523,7 +540,8 @@ fn render_scrollbar(f: &mut Frame, area: Rect, state: &mut ScrollbarState) {
 /// then mutably borrow the render cache.
 struct Preview {
     key: (String, String),
-    number: u64,
+    /// The number, with its `#` or `!`.
+    number: String,
     title: String,
     state: (&'static str, Color),
     meta: Vec<(&'static str, Vec<Span<'static>>)>,
@@ -545,7 +563,7 @@ fn preview_for(app: &App) -> Option<Preview> {
                         Span::styled(pr.base_ref_name.clone(), Style::new().fg(ACCENT)),
                     ],
                 ),
-                ("Checks", vec![checks_span(pr.checks(), true)]),
+                ("Checks", vec![checks_span(pr.checks, true)]),
                 (
                     "Review",
                     vec![review_span(pr.review_decision.as_deref(), true)],
@@ -566,7 +584,7 @@ fn preview_for(app: &App) -> Option<Preview> {
             }
             Preview {
                 key: (pr.url.clone(), pr.updated_at.clone()),
-                number: pr.number,
+                number: format!("{}{}", app.repo.kind.sigil(), pr.number),
                 title: pr.title.clone(),
                 state: pr_state(pr),
                 meta,
@@ -603,7 +621,7 @@ fn preview_for(app: &App) -> Option<Preview> {
             }
             Preview {
                 key: (is.url.clone(), is.updated_at.clone()),
-                number: is.number,
+                number: format!("#{}", is.number),
                 title: is.title.clone(),
                 state: issue_state(is),
                 meta,
@@ -645,7 +663,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     let (state, color) = p.state;
     lines.push(Line::from(vec![
         Span::styled(format!(" {state} "), Style::new().fg(BASE).bg(color).bold()),
-        Span::styled(format!("  #{}", p.number), Style::new().fg(OVERLAY).bold()),
+        Span::styled(format!("  {}", p.number), Style::new().fg(OVERLAY).bold()),
     ]));
     lines.push(Line::raw(""));
     for l in wrap(
@@ -857,18 +875,18 @@ fn truncate(s: &str, width: usize) -> String {
 
 fn draw_confirm_popup(
     f: &mut Frame,
+    kind: Kind,
     action: Action,
     targets: &[(u64, String)],
     warnings: &[String],
 ) {
     let mut lines = vec![];
     for (n, title) in targets.iter().take(MAX_LISTED) {
+        let number = format!("{}{n} ", kind.sigil());
+        let width = POPUP_W as usize - 6 - number.len();
         lines.push(Line::from(vec![
-            Span::styled(format!("#{n} "), Style::new().fg(OVERLAY)),
-            Span::styled(
-                truncate(title, POPUP_W as usize - 6 - format!("#{n} ").len()),
-                Style::new().fg(TEXT).bold(),
-            ),
+            Span::styled(number, Style::new().fg(OVERLAY)),
+            Span::styled(truncate(title, width), Style::new().fg(TEXT).bold()),
         ]));
     }
     if targets.len() > MAX_LISTED {
@@ -902,9 +920,13 @@ fn draw_confirm_popup(
     let mut opts = vec![];
     let (title, color) = match action {
         Action::Merge => {
-            opts.extend(key("m", "merge", GREEN));
-            opts.extend(key("s", "squash", ACCENT));
-            opts.extend(key("r", "rebase", MAUVE));
+            for method in kind.merge_methods() {
+                opts.extend(match method {
+                    MergeMethod::Merge => key("m", "merge", GREEN),
+                    MergeMethod::Squash => key("s", "squash", ACCENT),
+                    MergeMethod::Rebase => key("r", "rebase", MAUVE),
+                });
+            }
             ("Merge", GREEN)
         }
         Action::Rebase => {
@@ -916,8 +938,8 @@ fn draw_confirm_popup(
     lines.push(Line::from(opts));
 
     let title = match targets.len() {
-        1 => format!(" {title} pull request? "),
-        n => format!(" {title} {n} pull requests? "),
+        1 => format!(" {title} {}? ", kind.long()),
+        n => format!(" {title} {n} {}s? ", kind.long()),
     };
     // Lines plus border and top padding; the key row may wrap on narrow terminals.
     let area = popup_area(f.area(), POPUP_W, lines.len() as u16 + 4);
@@ -935,7 +957,15 @@ fn draw_confirm_popup(
     );
 }
 
-fn draw_help(f: &mut Frame) {
+fn draw_help(f: &mut Frame, kind: Kind) {
+    let pr = kind.short();
+    let methods = match kind {
+        Kind::GitHub => "merge/squash/rebase",
+        Kind::GitLab => "merge/squash",
+    };
+    let merge = format!("Merge {pr} (choose {methods})");
+    let rebase = format!("Rebase {pr} branch onto its base");
+    let checkout = format!("Check out {pr} branch locally and quit");
     let rows = [
         ("j / k  ↓ / ↑", "Move selection"),
         ("g / G", "Jump to top / bottom"),
@@ -944,9 +974,9 @@ fn draw_help(f: &mut Frame) {
         ("space", "Select row for a bulk action"),
         ("a", "Select / deselect all visible rows"),
         ("o", "Open in browser"),
-        ("m", "Merge PR (choose merge/squash/rebase)"),
-        ("u", "Rebase PR branch onto its base"),
-        ("b", "Check out PR branch locally and quit"),
+        ("m", merge.as_str()),
+        ("u", rebase.as_str()),
+        ("b", checkout.as_str()),
         ("/", "Filter by title, author, label, #"),
         ("s", "Cycle state filter (open/closed/…)"),
         ("enter / p", "Toggle preview pane"),
@@ -990,7 +1020,6 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use serde_json::json;
     use std::time::Instant;
 
     fn render(app: &mut App, w: u16, h: u16) -> String {
@@ -1063,11 +1092,12 @@ mod tests {
 
     #[test]
     fn state_and_status_labels() {
-        let p = |extra| fixtures::pr(1, "t", extra);
-        assert_eq!(pr_state(&p(json!({}))).0, "● open");
-        assert_eq!(pr_state(&p(json!({"isDraft": true}))).0, "○ draft");
-        assert_eq!(pr_state(&p(json!({"state": "MERGED"}))).0, "◆ merged");
-        assert_eq!(pr_state(&p(json!({"state": "CLOSED"}))).0, "✕ closed");
+        assert_eq!(pr_state(&fixtures::pr(1, "t")).0, "● open");
+        assert_eq!(pr_state(&fixtures::draft(1, "t")).0, "○ draft");
+        assert_eq!(pr_state(&fixtures::merged(1, "t")).0, "◆ merged");
+        let mut closed = fixtures::pr(1, "t");
+        closed.state = "CLOSED".into();
+        assert_eq!(pr_state(&closed).0, "✕ closed");
 
         let mut is = fixtures::issue(1, "t");
         assert_eq!(issue_state(&is).0, "● open");
@@ -1138,10 +1168,10 @@ mod tests {
         let mut app = fixtures::app();
         app.issues[0].comment_count = 4;
         app.issues[0].assignees = vec![
-            crate::github::Author {
+            crate::forge::Author {
                 login: "dan".into(),
             },
-            crate::github::Author {
+            crate::forge::Author {
                 login: "eve".into(),
             },
         ];
@@ -1193,7 +1223,7 @@ mod tests {
 
     #[test]
     fn empty_and_loading_states() {
-        let mut app = App::idle("o/r".into());
+        let mut app = fixtures::empty_app(Kind::GitHub);
         let out = render(&mut app, 120, 30);
         assert!(out.contains("No pull requests"), "{out}");
         assert!(out.contains("Nothing selected"), "{out}");
@@ -1286,7 +1316,7 @@ mod tests {
         app.handle_msg(Msg::Prs(
             0,
             Ok((1..=12)
-                .map(|n| fixtures::pr(n, &format!("PR {n}"), json!({"isDraft": true})))
+                .map(|n| fixtures::draft(n, &format!("PR {n}")))
                 .collect()),
         ));
         press(&mut app, "am");
@@ -1300,6 +1330,35 @@ mod tests {
         press(&mut app, "2 ");
         let out = render(&mut app, 120, 30);
         assert!(out.contains("1 selected"), "{out}");
+    }
+
+    #[test]
+    fn icon_and_wording_follow_the_forge() {
+        let mut app = fixtures::app();
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("( o.o )"), "{out}");
+
+        let mut app = fixtures::app_on(Kind::GitLab);
+        let out = render(&mut app, 120, 30);
+        for want in [r"\  V  /", "Merge Requests", "!101"] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        assert!(!out.contains("Pull") && !out.contains("#101"), "{out}");
+        // no room for the icon
+        assert!(!render(&mut app, 70, 30).contains(r"\  V  /"));
+
+        press(&mut app, "m");
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("Merge merge request?"), "{out}");
+        assert!(out.contains(" s  squash"), "{out}");
+        assert!(!out.contains(" r  rebase"), "{out}");
+
+        app.mode = Mode::Help;
+        let out = render(&mut app, 120, 30);
+        assert!(out.contains("Merge MR (choose merge/squash)"), "{out}");
+
+        let mut app = fixtures::empty_app(Kind::GitLab);
+        assert!(render(&mut app, 120, 30).contains("No merge requests"));
     }
 
     #[test]
@@ -1344,9 +1403,9 @@ mod tests {
 
     #[test]
     fn long_lists_get_a_scrollbar() {
-        let mut app = App::idle("o/r".into());
+        let mut app = fixtures::empty_app(Kind::GitHub);
         let prs = (1..=50)
-            .map(|n| fixtures::pr(n, &format!("PR {n}"), json!({})))
+            .map(|n| fixtures::pr(n, &format!("PR {n}")))
             .collect();
         app.handle_msg(Msg::Prs(0, Ok(prs)));
         press(&mut app, "p");

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/growse/git-workbench/actions/workflows/ci.yml/badge.svg)](https://github.com/growse/git-workbench/actions/workflows/ci.yml)
 
-A terminal UI for browsing the pull requests and issues of the GitHub repo you're in. You can read them, filter them, merge PRs and check out PR branches without going to the browser.
+A terminal UI for browsing the pull requests (or merge requests) and issues of the GitHub or GitLab repo you're in. You can read them, filter them, merge PRs and check out PR branches without going to the browser.
 
 ![git-workbench demo](docs/demo.avif)
 
@@ -10,19 +10,20 @@ A terminal UI for browsing the pull requests and issues of the GitHub repo you'r
 
 ## Features
 
-- Works out the repo from your git remotes (`upstream`, then `origin`, then any other GitHub remote), or takes `-R owner/repo`.
+- Supports GitHub and GitLab, including self-hosted instances, and detects which one you're using. On GitLab you get MRs, `!123` and a different icon; below, "PR" means either.
+- Works out the repo from your git remotes (`upstream`, then `origin`, then any other GitHub or GitLab remote), or takes `-R owner/repo`.
 - Separate tabs for PRs and issues. PRs show state, CI result, review decision, diff size and whether there are merge conflicts.
 - A preview pane with the selected item's details and its description rendered from markdown, including tables, code blocks, task lists and GitHub alerts. HTML comments left over from PR templates are hidden.
-- Merge with `m`, choosing merge, squash or rebase. It warns you first if the PR is a draft, has conflicts or has failing checks.
-- Rebase a PR's branch onto its base with `u` (`gh pr update-branch --rebase`).
+- Merge with `m`, choosing merge, squash or (on GitHub) rebase. It warns you first if the PR is a draft, has conflicts or has failing checks.
+- Rebase a PR's branch onto its base with `u`.
 - Select several rows with `space` (or all visible rows with `a`), and `m`, `u` and `o` then act on all of them. Merges run one after another so they don't trip over each other on the base branch.
-- `b` exits and runs `gh pr checkout` for the selected PR.
+- `b` exits and checks out the selected PR's branch.
 - Filter by title, author, label or number with `/`, and switch between open, merged, closed and all with `s`.
-- Loading and merging happen in the background, so the UI doesn't freeze while waiting on GitHub.
+- Loading and merging happen in the background, so the UI doesn't freeze while waiting on the network.
 
 ## Requirements
 
-- The [GitHub CLI](https://cli.github.com/) (`gh`), logged in (`gh auth login`). git-workbench uses it for all API calls, so it inherits your auth, hosts and permissions.
+- `git`, and a token (see [Authentication](#authentication)).
 - A terminal with truecolor support.
 
 ## Install
@@ -39,17 +40,35 @@ cd git-workbench
 cargo install --path .
 ```
 
+## Authentication
+
+If you've logged in with [`gh`](https://cli.github.com/) or [`glab`](https://gitlab.com/gitlab-org/cli), that login is used, whether it's saved in a config file or the system keyring. The tools themselves aren't run and don't need to be installed. `glab`'s browser logins expire after a couple of hours; running any `glab` command that uses the API renews them.
+
+Otherwise, set an environment variable. These take precedence over saved logins:
+
+| Host                     | Variables                                  |
+| ------------------------ | ------------------------------------------ |
+| github.com               | `GH_TOKEN` or `GITHUB_TOKEN`               |
+| GitHub Enterprise Server | `GH_HOST` and `GH_ENTERPRISE_TOKEN`        |
+| gitlab.com               | `GITLAB_TOKEN`                             |
+| Self-hosted GitLab       | `GITLAB_HOST` and `GITLAB_TOKEN`           |
+
+Tokens are only sent to the host they're for. Public GitLab projects can be browsed without one.
+
+A self-hosted instance is recognised if you've logged in to it, if it's named in `GH_HOST` or `GITLAB_HOST`, or if its hostname contains `github` or `gitlab`.
+
 ## Usage
 
 ```sh
-cd some/github/clone
+cd some/clone
 git-workbench
 ```
 
 Or point it at any repo explicitly:
 
 ```sh
-git-workbench -R owner/repo
+git-workbench -R owner/repo                  # on github.com
+git-workbench -R gitlab.com/group/subgroup/repo
 ```
 
 ### Keys
@@ -63,7 +82,7 @@ git-workbench -R owner/repo
 | `space`                    | Select / deselect the row and move down        |
 | `a`                        | Select / deselect all visible rows             |
 | `o`                        | Open in browser                                |
-| `m`                        | Merge PR (then `m` merge, `s` squash, `r` rebase, `Esc` cancel) |
+| `m`                        | Merge PR (then `m` merge, `s` squash, `r` rebase (GitHub only), `Esc` cancel) |
 | `u`                        | Rebase PR branch onto its base (then `u` to confirm) |
 | `b`                        | Check out the PR's branch locally and quit     |
 | `/`                        | Filter by title, author, label or `#number`    |
@@ -78,9 +97,11 @@ git-workbench -R owner/repo
 ### Notes
 
 - Up to 200 items are loaded per tab.
-- Review decision, CI status and mergeability are only fetched for open PRs. They're slow for GitHub to compute and don't matter much once a PR is closed.
+- Review decision, CI status and mergeability are only fetched for open PRs. They're slow to compute and don't matter much once a PR is closed.
 - With rows selected, `o`, `m` and `u` act on all of them (even ones hidden by the filter), and the confirmation lists what will be changed. Without a selection they act on the highlighted row. `b` always uses the highlighted row.
-- `b` runs `gh pr checkout` after the TUI exits, so it needs to be run from a clone of the repo. `gh` will refuse if uncommitted changes are in the way.
+- On GitLab, whether merging creates a merge commit or fast-forwards is a project setting, and `m` also respects the MR's own squash setting.
+- Quitting while something is being merged or rebased waits for it to finish. Quit again to leave immediately.
+- `b` runs `git` after the TUI exits, so it needs to be run from a clone of the repo. It will refuse if uncommitted changes are in the way. Branches from forks track the PR itself, so you can pull updates but not push to the fork.
 
 ## Development
 

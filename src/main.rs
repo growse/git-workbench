@@ -1,6 +1,12 @@
 mod app;
+mod auth;
+mod checkout;
+mod forge;
 mod github;
+mod gitlab;
 mod markdown;
+#[cfg(test)]
+mod mock;
 mod theme;
 mod ui;
 
@@ -10,7 +16,6 @@ use ratatui::crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind,
 };
 use ratatui::crossterm::execute;
-use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 fn parse_args() -> Result<Option<String>> {
@@ -21,7 +26,7 @@ fn parse_args() -> Result<Option<String>> {
             "-R" | "--repo" => repo = args.next(),
             "-h" | "--help" => {
                 println!(
-                    "git-workbench [-R owner/repo]\n\nBrowse GitHub PRs and issues for the current repo."
+                    "git-workbench [-R [host/]owner/repo]\n\nBrowse GitHub PRs or GitLab MRs, and issues, for the current repo."
                 );
                 std::process::exit(0);
             }
@@ -31,13 +36,14 @@ fn parse_args() -> Result<Option<String>> {
     Ok(repo)
 }
 
-fn main() -> Result<ExitCode> {
+fn main() -> Result<()> {
     let repo = match parse_args()? {
-        Some(r) => r,
-        None => github::detect_repo()?,
+        Some(r) => forge::parse_repo_arg(&r)?,
+        None => forge::detect_repo()?,
     };
 
-    let mut app = App::new(repo);
+    let forge = forge::connect(&repo)?;
+    let mut app = App::new(repo, forge);
     let mut terminal = ratatui::init();
     // Capture the mouse so wheel events reach us as scroll events. Without
     // this, terminals translate the wheel into arrow keys (and trackpad
@@ -54,18 +60,17 @@ fn main() -> Result<ExitCode> {
     ratatui::restore();
     res?;
 
-    if let Some(n) = app.checkout {
-        println!("Checking out PR #{n}…");
-        let status = Command::new("gh")
-            .args(["pr", "checkout", &n.to_string(), "-R", &app.repo])
-            .status()?;
-        return Ok(if status.success() {
-            ExitCode::SUCCESS
-        } else {
-            ExitCode::FAILURE
-        });
+    if let Some(pr) = &app.checkout {
+        let kind = app.repo.kind;
+        println!(
+            "Checking out {} {}{}…",
+            kind.short(),
+            kind.sigil(),
+            pr.number
+        );
+        checkout::checkout(&app.repo, pr)?;
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {

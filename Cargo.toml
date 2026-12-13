@@ -1,7 +1,7 @@
 [package]
 name = "git-workbench"
 version = "0.2.1"
-description = "A TUI for browsing and merging GitHub pull requests and issues for the current repo"
+description = "A TUI for browsing and merging GitHub pull requests or GitLab merge requests, and issues, for the current repo"
 license-file = "LICENSE"
 repository = "https://github.com/growse/git-workbench"
 edition = "2024"
@@ -9,10 +9,25 @@ exclude = ["docs/", ".github/", ".pre-commit-config.yaml", "justfile"]
 
 [dependencies]
 anyhow = "1.0.105"
+base64 = "0.23.1"
 chrono = "0.4.45"
+gitlab = "0.1906"
+graphql_client = { version = "0.14", default-features = false }
+octocrab = { version = "0.55", default-features = false, features = ["default-client", "follow-redirect", "reqwest", "retry", "rustls", "rustls-aws-lc-rs", "timeout"] }
 open = "5.4.5"
 pulldown-cmark = { version = "0.13.6", default-features = false }
 ratatui = "0.30.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
 unicode-width = "0.2.3"
+yaml_serde = "0.10.7"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = "4"
+
+[target.'cfg(windows)'.dependencies]
+keyring-core = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"

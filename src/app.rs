@@ -1,12 +1,15 @@
 //! Application state and key handling. Network calls run on background threads
 //! and report back over a channel so the UI never blocks.
 
-use crate::github::{self, Issue, MergeMethod, PullRequest, author_login};
+use crate::forge::{
+    Checks, Forge, Issue, Kind, Label, MergeMethod, PullRequest, Repo, author_login,
+};
 use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::TableState;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::Instant;
@@ -70,6 +73,7 @@ impl InFlight {
         res: Result<()>,
         verb: &str,
         noun: &str,
+        kind: Kind,
     ) -> Option<(String, bool)> {
         self.prs.retain(|m| *m != n);
         match res {
@@ -79,20 +83,21 @@ impl InFlight {
         if !self.prs.is_empty() {
             return None;
         }
+        let (short, sigil) = (kind.short(), kind.sigil());
         let list = |ns: &[u64]| {
             ns.iter()
-                .map(|n| format!("#{n}"))
+                .map(|n| format!("{sigil}{n}"))
                 .collect::<Vec<_>>()
                 .join(" ")
         };
         let summary = match (self.ok.as_slice(), self.failed.as_slice()) {
-            ([n], []) => format!("{verb} PR #{n}"),
-            (ok, []) => format!("{verb} {} PRs: {}", ok.len(), list(ok)),
-            ([], [(n, e)]) => format!("{noun} of #{n} failed: {e}"),
+            ([n], []) => format!("{verb} {short} {sigil}{n}"),
+            (ok, []) => format!("{verb} {} {short}s: {}", ok.len(), list(ok)),
+            ([], [(n, e)]) => format!("{noun} of {sigil}{n} failed: {e}"),
             (ok, failed) => {
                 let failed = failed
                     .iter()
-                    .map(|(n, e)| format!("#{n} ({e})"))
+                    .map(|(n, e)| format!("{sigil}{n} ({e})"))
                     .collect::<Vec<_>>()
                     .join(", ");
                 if ok.is_empty() {
@@ -116,7 +121,8 @@ pub struct Status {
 }
 
 pub struct App {
-    pub repo: String,
+    pub repo: Repo,
+    forge: Arc<dyn Forge>,
     pub tab: Tab,
     pub mode: Mode,
     pub prs: Vec<PullRequest>,
@@ -146,25 +152,28 @@ pub struct App {
     pub status: Option<Status>,
     pub tick: usize,
     pub quit: bool,
-    /// PR to `gh pr checkout` after the TUI exits.
-    pub checkout: Option<u64>,
+    /// PR to check out after the TUI exits.
+    pub checkout: Option<PullRequest>,
+    /// Quit as soon as nothing is in flight any more.
+    quitting: bool,
     tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
 }
 
 impl App {
-    pub fn new(repo: String) -> Self {
-        let mut app = Self::idle(repo);
+    pub fn new(repo: Repo, forge: Arc<dyn Forge>) -> Self {
+        let mut app = Self::idle(repo, forge);
         app.refresh_prs();
         app.refresh_issues();
         app
     }
 
-    /// An app with no requests in flight. Tests use this to avoid calling `gh`.
-    pub(crate) fn idle(repo: String) -> Self {
+    /// An app with no requests in flight.
+    pub(crate) fn idle(repo: Repo, forge: Arc<dyn Forge>) -> Self {
         let (tx, rx) = channel();
         App {
             repo,
+            forge,
             tab: Tab::Prs,
             mode: Mode::Normal,
             prs: vec![],
@@ -190,6 +199,7 @@ impl App {
             tick: 0,
             quit: false,
             checkout: None,
+            quitting: false,
             tx,
             rx,
         }
@@ -200,28 +210,28 @@ impl App {
     fn refresh_prs(&mut self) {
         self.loading_prs = true;
         self.pr_gen += 1;
-        let (tx, repo, state, generation) = (
+        let (tx, forge, state, generation) = (
             self.tx.clone(),
-            self.repo.clone(),
+            self.forge.clone(),
             PR_STATES[self.pr_state],
             self.pr_gen,
         );
         thread::spawn(move || {
-            let _ = tx.send(Msg::Prs(generation, github::list_prs(&repo, state)));
+            let _ = tx.send(Msg::Prs(generation, forge.list_prs(state)));
         });
     }
 
     fn refresh_issues(&mut self) {
         self.loading_issues = true;
         self.issue_gen += 1;
-        let (tx, repo, state, generation) = (
+        let (tx, forge, state, generation) = (
             self.tx.clone(),
-            self.repo.clone(),
+            self.forge.clone(),
             ISSUE_STATES[self.issue_state],
             self.issue_gen,
         );
         thread::spawn(move || {
-            let _ = tx.send(Msg::Issues(generation, github::list_issues(&repo, state)));
+            let _ = tx.send(Msg::Issues(generation, forge.list_issues(state)));
         });
     }
 
@@ -253,7 +263,10 @@ impl App {
                         self.prs = prs;
                         self.clamp_all();
                     }
-                    Err(e) => self.set_error(format!("Failed to load PRs: {e}")),
+                    Err(e) => {
+                        let short = self.repo.kind.short();
+                        self.set_error(format!("Failed to load {short}s: {e}"))
+                    }
                 }
             }
             Msg::Issues(_, res) => {
@@ -269,11 +282,15 @@ impl App {
                 }
             }
             Msg::Merged(n, method, res) => {
-                let done = self.merging.finish(n, res, method.verb(), "Merge");
+                let done = self
+                    .merging
+                    .finish(n, res, method.verb(), "Merge", self.repo.kind);
                 self.batch_done(done);
             }
             Msg::Rebased(n, res) => {
-                let done = self.rebasing.finish(n, res, "Rebased", "Rebase");
+                let done = self
+                    .rebasing
+                    .finish(n, res, "Rebased", "Rebase", self.repo.kind);
                 self.batch_done(done);
             }
         }
@@ -282,9 +299,16 @@ impl App {
     fn batch_done(&mut self, done: Option<(String, bool)>) {
         let Some((text, failed)) = done else { return };
         if failed {
+            // Stay, so that the error gets seen.
+            self.quitting = false;
+            self.checkout = None;
             self.set_error(text);
         } else {
             self.set_info(text);
+        }
+        if self.quitting && self.merging.prs.is_empty() && self.rebasing.prs.is_empty() {
+            self.quit = true;
+            return;
         }
         self.refresh_prs();
     }
@@ -307,12 +331,12 @@ impl App {
 
     // ---------- filtered views ----------
 
-    fn matches(&self, number: u64, title: &str, author: &str, labels: &[github::Label]) -> bool {
+    fn matches(&self, number: u64, title: &str, author: &str, labels: &[Label]) -> bool {
         if self.filter.is_empty() {
             return true;
         }
         let f = self.filter.to_lowercase();
-        let f = f.trim_start_matches('#');
+        let f = f.trim_start_matches(['#', '!']);
         number.to_string().starts_with(f)
             || title.to_lowercase().contains(f)
             || author.to_lowercase().contains(f)
@@ -504,9 +528,10 @@ impl App {
                 Action::Merge => "Merging",
                 Action::Rebase => "Rebasing",
             };
-            self.set_error(format!("{what} only applies to pull requests"));
+            self.set_error(format!("{what} only applies to {}s", self.repo.kind.long()));
             return;
         }
+        let (short, sigil) = (self.repo.kind.short(), self.repo.kind.sigil());
         let prs = self.pr_targets();
         let single = prs.len() == 1;
         let mut targets = vec![];
@@ -514,21 +539,21 @@ impl App {
         let mut warnings = vec![];
         for pr in prs {
             if let Some(why) = self.blocker(pr) {
-                skipped.push(format!("#{} {why}", pr.number));
+                skipped.push(format!("{sigil}{} {why}", pr.number));
                 continue;
             }
             targets.push((pr.number, pr.title.clone()));
             if action == Action::Merge {
                 let subject = if single {
-                    "This PR".to_string()
+                    format!("This {short}")
                 } else {
-                    format!("#{}", pr.number)
+                    format!("{sigil}{}", pr.number)
                 };
                 if pr.is_draft {
                     warnings.push(format!("{subject} is a draft."));
                 } else if pr.mergeable.as_deref() == Some("CONFLICTING") {
                     warnings.push(format!("{subject} has merge conflicts."));
-                } else if pr.checks() == github::Checks::Failing {
+                } else if pr.checks == Checks::Failing {
                     warnings.push(format!("{subject} has failing checks."));
                 }
             }
@@ -536,9 +561,9 @@ impl App {
         if targets.is_empty() {
             match skipped.as_slice() {
                 [] => {}
-                [why] => self.set_error(format!("PR {why}")),
+                [why] => self.set_error(format!("{short} {why}")),
                 _ => self.set_error(format!(
-                    "None of the selected PRs can be changed: {}",
+                    "None of the selected {short}s can be changed: {}",
                     skipped.join(", ")
                 )),
             }
@@ -552,14 +577,41 @@ impl App {
         };
     }
 
-    fn request_checkout(&mut self) {
-        if self.tab != Tab::Prs {
-            self.set_error("Checkout only applies to pull requests".into());
+    /// Quit, but let merges and rebases finish first: they'd be cut short
+    /// otherwise, some before they've even been sent. Asking twice quits anyway.
+    fn request_quit(&mut self) {
+        let what = match (self.merging.prs.is_empty(), self.rebasing.prs.is_empty()) {
+            (false, _) => "merging",
+            (_, false) => "rebasing",
+            _ => {
+                self.quit = true;
+                return;
+            }
+        };
+        if self.quitting {
+            self.quit = true;
             return;
         }
-        if let Some(n) = self.selected_pr().map(|p| p.number) {
-            self.checkout = Some(n);
-            self.quit = true;
+        self.quitting = true;
+        self.set_info(format!("Will quit when done {what} (again to quit now)"));
+    }
+
+    fn request_plain_quit(&mut self) {
+        self.checkout = None;
+        self.request_quit();
+    }
+
+    fn request_checkout(&mut self) {
+        if self.tab != Tab::Prs {
+            self.set_error(format!(
+                "Checkout only applies to {}s",
+                self.repo.kind.long()
+            ));
+            return;
+        }
+        if let Some(pr) = self.selected_pr().cloned() {
+            self.checkout = Some(pr);
+            self.request_quit();
         }
     }
 
@@ -569,10 +621,10 @@ impl App {
         self.mode = Mode::Normal;
         self.marked_prs.clear();
         self.merging.start(&numbers);
-        let (tx, repo) = (self.tx.clone(), self.repo.clone());
+        let (tx, forge) = (self.tx.clone(), self.forge.clone());
         thread::spawn(move || {
             for n in numbers {
-                let res = github::merge_pr(&repo, n, method);
+                let res = forge.merge_pr(n, method);
                 let _ = tx.send(Msg::Merged(n, method, res));
             }
         });
@@ -582,10 +634,10 @@ impl App {
         self.mode = Mode::Normal;
         self.marked_prs.clear();
         self.rebasing.start(&numbers);
-        let (tx, repo) = (self.tx.clone(), self.repo.clone());
+        let (tx, forge) = (self.tx.clone(), self.forge.clone());
         thread::spawn(move || {
             for n in numbers {
-                let res = github::rebase_pr(&repo, n);
+                let res = forge.rebase_pr(n);
                 let _ = tx.send(Msg::Rebased(n, res));
             }
         });
@@ -617,7 +669,7 @@ impl App {
 
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.quit = true;
+            self.request_plain_quit();
             return;
         }
         match &self.mode {
@@ -654,7 +706,15 @@ impl App {
                         self.do_merge(ns, MergeMethod::Merge)
                     }
                     (Action::Merge, KeyCode::Char('s')) => self.do_merge(ns, MergeMethod::Squash),
-                    (Action::Merge, KeyCode::Char('r')) => self.do_merge(ns, MergeMethod::Rebase),
+                    (Action::Merge, KeyCode::Char('r'))
+                        if self
+                            .repo
+                            .kind
+                            .merge_methods()
+                            .contains(&MergeMethod::Rebase) =>
+                    {
+                        self.do_merge(ns, MergeMethod::Rebase)
+                    }
                     (Action::Rebase, KeyCode::Char('u' | 'y') | KeyCode::Enter) => {
                         self.do_rebase(ns)
                     }
@@ -667,13 +727,13 @@ impl App {
 
     fn on_normal_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.request_plain_quit(),
             KeyCode::Esc if !self.marks().is_empty() => self.marks().clear(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter.clear();
                 self.clamp_all();
             }
-            KeyCode::Esc => self.quit = true,
+            KeyCode::Esc => self.request_plain_quit(),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Tab
             | KeyCode::BackTab
@@ -729,42 +789,88 @@ fn clamp(state: &mut TableState, len: usize) {
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
-    use serde_json::{Value, json};
+    use crate::forge::Author;
+    use anyhow::bail;
 
-    pub fn pr(number: u64, title: &str, extra: Value) -> PullRequest {
-        let mut v = json!({
-            "number": number,
-            "title": title,
-            "author": {"login": "alice"},
-            "state": "OPEN",
-            "headRefName": "feature",
-            "baseRefName": "main",
-            "updatedAt": "2026-01-01T00:00:00Z",
-            "url": format!("https://github.com/o/r/pull/{number}"),
-            "labels": [{"name": "Enhancement", "color": "a2eeef"}],
-            "additions": 10,
-            "deletions": 2,
-            "body": "Some **body** text",
-        });
-        if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
-            for (k, x) in extra {
-                v.insert(k.clone(), x.clone());
-            }
+    /// A code host where nothing works.
+    struct Offline;
+
+    impl Forge for Offline {
+        fn list_prs(&self, _: &str) -> Result<Vec<PullRequest>> {
+            bail!("offline")
         }
-        serde_json::from_value(v).unwrap()
+        fn list_issues(&self, _: &str) -> Result<Vec<Issue>> {
+            bail!("offline")
+        }
+        fn merge_pr(&self, _: u64, _: MergeMethod) -> Result<()> {
+            bail!("offline")
+        }
+        fn rebase_pr(&self, _: u64) -> Result<()> {
+            bail!("offline")
+        }
+    }
+
+    pub fn empty_app(kind: Kind) -> App {
+        let repo = Repo {
+            kind,
+            host: "example.com".into(),
+            path: "o/r".into(),
+        };
+        App::idle(repo, Arc::new(Offline))
+    }
+
+    pub fn pr(number: u64, title: &str) -> PullRequest {
+        PullRequest {
+            number,
+            title: title.into(),
+            author: Some(Author {
+                login: "alice".into(),
+            }),
+            state: "OPEN".into(),
+            is_draft: false,
+            head_ref_name: "feature".into(),
+            base_ref_name: "main".into(),
+            is_cross_repository: false,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            review_decision: None,
+            checks: Checks::None,
+            mergeable: None,
+            url: format!("https://github.com/o/r/pull/{number}"),
+            labels: vec![Label {
+                name: "Enhancement".into(),
+                color: "a2eeef".into(),
+            }],
+            additions: 10,
+            deletions: 2,
+            body: "Some **body** text".into(),
+        }
+    }
+
+    pub fn draft(number: u64, title: &str) -> PullRequest {
+        PullRequest {
+            is_draft: true,
+            ..pr(number, title)
+        }
+    }
+
+    pub fn merged(number: u64, title: &str) -> PullRequest {
+        PullRequest {
+            state: "MERGED".into(),
+            ..pr(number, title)
+        }
     }
 
     pub fn issue(number: u64, title: &str) -> Issue {
         Issue {
             number,
             title: title.into(),
-            author: Some(github::Author {
+            author: Some(Author {
                 login: "bob".into(),
             }),
             state: "OPEN".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
             url: format!("https://github.com/o/r/issues/{number}"),
-            labels: vec![github::Label {
+            labels: vec![Label {
                 name: "bug".into(),
                 color: "d73a4a".into(),
             }],
@@ -776,13 +882,21 @@ pub(crate) mod fixtures {
 
     /// An app with three PRs and two issues loaded, nothing in flight.
     pub fn app() -> App {
-        let mut app = App::idle("o/r".into());
+        app_on(Kind::GitHub)
+    }
+
+    pub fn app_on(kind: Kind) -> App {
+        let mut app = empty_app(kind);
+        let mut carols = pr(102, "Fix gadgets");
+        carols.author = Some(Author {
+            login: "carol".into(),
+        });
         app.handle_msg(Msg::Prs(
             0,
             Ok(vec![
-                pr(101, "Add widgets", json!({})),
-                pr(102, "Fix gadgets", json!({"author": {"login": "carol"}})),
-                pr(103, "Draft thing", json!({"isDraft": true})),
+                pr(101, "Add widgets"),
+                carols,
+                draft(103, "Draft thing"),
             ]),
         ));
         app.handle_msg(Msg::Issues(
@@ -799,7 +913,6 @@ mod tests {
     use super::*;
     use anyhow::anyhow;
     use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
-    use serde_json::json;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -964,7 +1077,7 @@ mod tests {
         let mut app = app();
         app.marked_prs.extend([101, 103]);
         app.marked_issues.extend([201]);
-        app.handle_msg(Msg::Prs(0, Ok(vec![pr(103, "still here", json!({}))])));
+        app.handle_msg(Msg::Prs(0, Ok(vec![pr(103, "still here")])));
         app.handle_msg(Msg::Issues(0, Ok(vec![])));
         assert_eq!(
             app.marked_prs.iter().copied().collect::<Vec<_>>(),
@@ -1020,10 +1133,10 @@ mod tests {
         app.handle_msg(Msg::Prs(
             0,
             Ok(vec![
-                pr(1, "ok", json!({})),
-                pr(2, "draft", json!({"isDraft": true})),
-                pr(3, "old", json!({"state": "MERGED"})),
-                pr(4, "busy", json!({})),
+                pr(1, "ok"),
+                draft(2, "draft"),
+                merged(3, "old"),
+                pr(4, "busy"),
             ]),
         ));
         app.rebasing.start(&[4]);
@@ -1128,7 +1241,7 @@ mod tests {
 
     #[test]
     fn moving_in_an_empty_list_clears_selection() {
-        let mut app = App::idle("o/r".into());
+        let mut app = empty_app(Kind::GitHub);
         press(&mut app, "j");
         assert_eq!(app.pr_table.selected(), None);
         press(&mut app, "G");
@@ -1225,7 +1338,7 @@ mod tests {
     fn selection_clamps_when_list_shrinks() {
         let mut app = app();
         press(&mut app, "G");
-        app.handle_msg(Msg::Prs(0, Ok(vec![pr(1, "only", json!({}))])));
+        app.handle_msg(Msg::Prs(0, Ok(vec![pr(1, "only")])));
         assert_eq!(selected_pr(&app), 1);
         app.handle_msg(Msg::Prs(0, Ok(vec![])));
         assert_eq!(app.pr_table.selected(), None);
@@ -1317,12 +1430,10 @@ mod tests {
             Some("This PR is a draft.")
         );
 
-        let conflicting = pr(1, "c", json!({"mergeable": "CONFLICTING"}));
-        let failing = pr(
-            2,
-            "f",
-            json!({"statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]}),
-        );
+        let mut conflicting = pr(1, "c");
+        conflicting.mergeable = Some("CONFLICTING".into());
+        let mut failing = pr(2, "f");
+        failing.checks = Checks::Failing;
         app.handle_msg(Msg::Prs(0, Ok(vec![conflicting, failing])));
         press(&mut app, "g");
         assert_eq!(
@@ -1347,10 +1458,7 @@ mod tests {
             "PR #101 is already being merged"
         );
 
-        app.handle_msg(Msg::Prs(
-            0,
-            Ok(vec![pr(5, "old", json!({"state": "MERGED"}))]),
-        ));
+        app.handle_msg(Msg::Prs(0, Ok(vec![merged(5, "old")])));
         press(&mut app, "m");
         assert_eq!(app.status.take().unwrap().text, "PR #5 is merged");
 
@@ -1361,7 +1469,7 @@ mod tests {
         );
 
         // nothing selected: nothing happens
-        let mut empty = App::idle("o/r".into());
+        let mut empty = empty_app(Kind::GitHub);
         press(&mut empty, "m");
         assert!(matches!(empty.mode, Mode::Normal));
         assert!(empty.status.is_none());
@@ -1371,17 +1479,80 @@ mod tests {
     fn checkout() {
         let mut app = app();
         press(&mut app, "jb");
-        assert_eq!(app.checkout, Some(102));
+        assert_eq!(app.checkout.map(|p| p.number), Some(102));
         assert!(app.quit);
 
         let mut app = super::fixtures::app();
         press(&mut app, "2b");
-        assert_eq!(app.checkout, None);
+        assert!(app.checkout.is_none());
         assert!(!app.quit);
         assert_eq!(
             app.status.unwrap().text,
             "Checkout only applies to pull requests"
         );
+    }
+
+    #[test]
+    fn quitting_waits_for_work_in_flight() {
+        let mut app = app();
+        app.merging.start(&[101]);
+        app.rebasing.start(&[103]);
+        press(&mut app, "jb");
+        assert!(!app.quit);
+        assert_eq!(
+            app.status.as_ref().unwrap().text,
+            "Will quit when done merging (again to quit now)"
+        );
+        app.handle_msg(Msg::Merged(101, MergeMethod::Merge, Ok(())));
+        assert!(!app.quit, "still rebasing");
+        app.handle_msg(Msg::Rebased(103, Ok(())));
+        assert!(app.quit);
+        assert_eq!(app.checkout.map(|p| p.number), Some(102));
+
+        // a failure keeps the app open to show it
+        let mut app = super::fixtures::app();
+        app.merging.start(&[101]);
+        press(&mut app, "q");
+        app.handle_msg(Msg::Merged(101, MergeMethod::Merge, Err(anyhow!("no"))));
+        assert!(!app.quit);
+        assert!(app.status.as_ref().unwrap().error);
+        press(&mut app, "q");
+        assert!(app.quit);
+
+        // asking twice doesn't wait
+        let mut app = super::fixtures::app();
+        app.merging.start(&[101]);
+        app.on_key(ctrl('c'));
+        assert!(!app.quit);
+        app.on_key(ctrl('c'));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn gitlab_wording() {
+        let mut app = app_on(Kind::GitLab);
+        let text = |app: &mut App| app.status.take().unwrap().text;
+        app.handle_msg(Msg::Prs(0, Err(anyhow!("x"))));
+        assert_eq!(text(&mut app), "Failed to load MRs: x");
+        press(&mut app, "2m");
+        assert_eq!(text(&mut app), "Merging only applies to merge requests");
+        press(&mut app, "1");
+
+        app.filter = "!102".into();
+        assert_eq!(app.visible_prs().len(), 1);
+        app.filter.clear();
+
+        app.rebasing.start(&[101]);
+        press(&mut app, "m");
+        assert_eq!(text(&mut app), "MR !101 is being rebased");
+        app.handle_msg(Msg::Rebased(101, Ok(())));
+        assert_eq!(text(&mut app), "Rebased MR !101");
+
+        // rebase-merging isn't something GitLab lets you choose
+        press(&mut app, "mr");
+        assert!(matches!(app.mode, Mode::Confirm { .. }));
+        press(&mut app, "s");
+        assert_eq!(app.merging.prs, vec![101]);
     }
 
     #[test]
