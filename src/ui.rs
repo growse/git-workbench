@@ -1,7 +1,9 @@
 //! Rendering.
 
-use crate::app::{Action, App, ISSUE_STATES, Mode, PR_STATES, Tab};
-use crate::forge::{Checks, Issue, Kind, Label, MergeMethod, PullRequest, author_login};
+use crate::app::{Action, App, ISSUE_STATES, Mode, PR_STATES, RUN_STATES, Tab};
+use crate::forge::{
+    Checks, Issue, Kind, Label, MergeMethod, PullRequest, Run, RunStatus, author_login,
+};
 use crate::markdown::{self, wrap};
 use crate::theme::*;
 use chrono::{DateTime, Utc};
@@ -49,6 +51,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.tab {
         Tab::Prs => draw_prs(f, app, list_area),
         Tab::Issues => draw_issues(f, app, list_area),
+        Tab::Runs => draw_runs(f, app, list_area),
     }
     if let Some(area) = detail_area {
         draw_detail(f, app, area);
@@ -109,25 +112,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Below this width the tabs need the space more than the icon does.
-const MIN_ICON_WIDTH: u16 = 76;
+/// How wide the icon to the left of the tabs is.
+const ICON_WIDTH: u16 = 9;
 
 fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
-    let mut area = area;
-    if area.width >= MIN_ICON_WIDTH {
-        let [icon, rest] =
-            Layout::horizontal([Constraint::Length(9), Constraint::Min(0)]).areas(area);
-        let color = match app.repo.kind {
-            Kind::GitHub => TEXT,
-            Kind::GitLab => PEACH,
-        };
-        let lines = app.repo.kind.icon().map(|l| Line::raw(format!(" {l} ")));
-        f.render_widget(
-            Paragraph::new(lines.to_vec()).style(Style::new().fg(color).bold()),
-            icon,
-        );
-        area = rest;
-    }
     let spin = SPINNER[app.tick % SPINNER.len()];
     let count = |n: usize, total: usize, loading: bool| {
         if loading {
@@ -180,6 +168,31 @@ fn draw_tabs(f: &mut Frame, app: &App, area: Rect) {
         ISSUE_STATES[app.issue_state],
         app.tab == Tab::Issues,
     ));
+    spans.push(Span::raw("  "));
+    spans.extend(pill(
+        app.repo.kind.runs_heading(),
+        count(app.visible_runs().len(), app.runs.len(), app.loading_runs),
+        RUN_STATES[app.run_state],
+        app.tab == Tab::Runs,
+    ));
+
+    // The tabs need the space more than the icon does.
+    let mut area = area;
+    let tabs_width = Line::from(spans.clone()).width() as u16 + 2;
+    if area.width >= tabs_width + ICON_WIDTH {
+        let [icon, rest] =
+            Layout::horizontal([Constraint::Length(ICON_WIDTH), Constraint::Min(0)]).areas(area);
+        let color = match app.repo.kind {
+            Kind::GitHub => TEXT,
+            Kind::GitLab => PEACH,
+        };
+        let lines = app.repo.kind.icon().map(|l| Line::raw(format!(" {l} ")));
+        f.render_widget(
+            Paragraph::new(lines.to_vec()).style(Style::new().fg(color).bold()),
+            icon,
+        );
+        area = rest;
+    }
 
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -435,6 +448,148 @@ fn draw_issues(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
+fn draw_runs(f: &mut Frame, app: &mut App, area: Rect) {
+    let kind = app.repo.kind;
+    let wide = area.width >= 120;
+    let rows: Vec<Row> = app
+        .visible_runs()
+        .into_iter()
+        .map(|run| {
+            let (state, color) = run_state(run.status);
+            let marked = app.marked_runs.contains(&run.id);
+            // GitLab has no workflows; what started it says more.
+            let group = match kind {
+                Kind::GitHub => run.workflow.clone(),
+                Kind::GitLab => event_name(&run.event),
+            };
+            let mut cells = vec![
+                mark_cell(marked),
+                Cell::from(Span::styled(
+                    format!("#{}", run.number),
+                    Style::new().fg(OVERLAY),
+                )),
+                Cell::from(run.title.clone()),
+                Cell::from(Span::styled(group, Style::new().fg(LAVENDER))),
+            ];
+            if wide {
+                cells.push(Cell::from(Span::styled(
+                    run.branch.clone(),
+                    Style::new().fg(ACCENT),
+                )));
+                if kind == Kind::GitHub {
+                    cells.push(Cell::from(Span::styled(
+                        event_name(&run.event),
+                        Style::new().fg(SUBTEXT),
+                    )));
+                }
+                cells.push(Cell::from(Span::styled(
+                    author_login(&run.actor).to_string(),
+                    Style::new().fg(PEACH),
+                )));
+            }
+            cells.push(Cell::from(Span::styled(state, Style::new().fg(color))));
+            if wide {
+                cells.push(Cell::from(
+                    Line::from(Span::styled(run_took(run), Style::new().fg(SUBTEXT)))
+                        .alignment(Alignment::Right),
+                ));
+            }
+            cells.push(Cell::from(Span::styled(
+                ago(&run.created_at),
+                Style::new().fg(SUBTEXT),
+            )));
+            marked_row(Row::new(cells), marked)
+        })
+        .collect();
+
+    let group = match kind {
+        Kind::GitHub => "Workflow",
+        Kind::GitLab => "Source",
+    };
+    let mut widths = vec![
+        Constraint::Length(1),
+        Constraint::Length(7),
+        Constraint::Fill(1),
+        Constraint::Length(16),
+    ];
+    let mut headers = vec!["", "#", "Title", group];
+    if wide {
+        widths.push(Constraint::Length(18));
+        headers.push("Branch");
+        if kind == Kind::GitHub {
+            widths.push(Constraint::Length(12));
+            headers.push("Event");
+        }
+        widths.push(Constraint::Length(14));
+        headers.push("By");
+    }
+    widths.push(Constraint::Length(11));
+    headers.push("Status");
+    if wide {
+        widths.push(Constraint::Length(6));
+        headers.push("  Took");
+    }
+    widths.push(Constraint::Length(4));
+    headers.push("Age");
+
+    let len = rows.len();
+    let table = Table::new(rows, widths)
+        .header(header_row(&headers))
+        .block(table_block(kind.runs_heading(), app.marked_runs.len()))
+        .row_highlight_style(highlight())
+        .highlight_symbol(Span::styled("▌", Style::new().fg(ACCENT)))
+        .column_spacing(if wide { 2 } else { 1 });
+
+    f.render_stateful_widget(table, area, &mut app.run_table);
+    let sel = app.run_table.selected();
+    finish_list(
+        f,
+        area,
+        len,
+        sel,
+        app.loading_runs,
+        app.tick,
+        &format!("No {}s", kind.run_noun()),
+        &format!("Loading {}s…", kind.run_noun()),
+    );
+}
+
+fn run_state(s: RunStatus) -> (&'static str, Color) {
+    match s {
+        RunStatus::Queued => ("○ queued", OVERLAY),
+        RunStatus::Running => ("● running", YELLOW),
+        RunStatus::Waiting => ("◐ waiting", PEACH),
+        RunStatus::Success => ("✓ success", GREEN),
+        RunStatus::Failed => ("✗ failed", RED),
+        RunStatus::Cancelled => ("⊘ cancelled", OVERLAY),
+        RunStatus::Skipped => ("» skipped", OVERLAY),
+    }
+}
+
+/// `pull_request` → `pull request`, `merge_request_event` → `merge request`.
+fn event_name(e: &str) -> String {
+    e.strip_suffix("_event").unwrap_or(e).replace('_', " ")
+}
+
+/// How long a run took, or has been going for so far.
+fn run_took(run: &Run) -> String {
+    let secs = match (run.duration, &run.started_at) {
+        (Some(d), _) => d as i64,
+        (None, Some(start)) if run.status == RunStatus::Running => {
+            let Ok(t) = DateTime::parse_from_rfc3339(start) else {
+                return String::new();
+            };
+            (Utc::now() - t.with_timezone(&Utc)).num_seconds().max(0)
+        }
+        _ => return String::new(),
+    };
+    match secs {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m{:02}s", s / 60, s % 60),
+        s => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
 fn pr_state(pr: &PullRequest) -> (&'static str, Color) {
     match (pr.state.as_str(), pr.is_draft) {
         ("OPEN", true) => ("○ draft", OVERLAY),
@@ -545,7 +700,8 @@ struct Preview {
     title: String,
     state: (&'static str, Color),
     meta: Vec<(&'static str, Vec<Span<'static>>)>,
-    body: String,
+    /// Markdown, if it's something with a description.
+    body: Option<String>,
 }
 
 fn preview_for(app: &App) -> Option<Preview> {
@@ -588,7 +744,7 @@ fn preview_for(app: &App) -> Option<Preview> {
                 title: pr.title.clone(),
                 state: pr_state(pr),
                 meta,
-                body: pr.body.clone(),
+                body: Some(pr.body.clone()),
             }
         }),
         Tab::Issues => app.selected_issue().map(|is| {
@@ -625,7 +781,50 @@ fn preview_for(app: &App) -> Option<Preview> {
                 title: is.title.clone(),
                 state: issue_state(is),
                 meta,
-                body: is.body.clone(),
+                body: Some(is.body.clone()),
+            }
+        }),
+        Tab::Runs => app.selected_run().map(|run| {
+            let kind = app.repo.kind;
+            let text = |s: String, c: Color| vec![Span::styled(s, Style::new().fg(c))];
+            let mut meta = vec![];
+            if !run.workflow.is_empty() {
+                meta.push(("Workflow", text(run.workflow.clone(), LAVENDER)));
+            }
+            if !run.branch.is_empty() {
+                let label = match kind {
+                    Kind::GitHub => "Branch",
+                    Kind::GitLab => "Ref",
+                };
+                meta.push((label, text(run.branch.clone(), ACCENT)));
+            }
+            let started_by = match kind {
+                Kind::GitHub => "Event",
+                Kind::GitLab => "Source",
+            };
+            meta.push((started_by, text(event_name(&run.event), TEXT)));
+            meta.push(("By", vec![login(author_login(&run.actor))]));
+            meta.push(("Created", vec![updated(&run.created_at)]));
+            let took = run_took(run);
+            if !took.is_empty() {
+                let label = if run.duration.is_none() {
+                    "Running"
+                } else {
+                    "Took"
+                };
+                meta.push((label, text(took, TEXT)));
+            }
+            Preview {
+                key: (run.url.clone(), run.created_at.clone()),
+                number: format!("#{}", run.number),
+                title: if run.title.is_empty() {
+                    "(untitled)".into()
+                } else {
+                    run.title.clone()
+                },
+                state: run_state(run.status),
+                meta,
+                body: None,
             }
         }),
     }
@@ -692,6 +891,14 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
     lines.push(Line::raw(""));
+    let Some(text) = p.body else {
+        lines.push(Line::from(Span::styled(
+            "o shows the details in the browser",
+            Style::new().fg(OVERLAY).italic(),
+        )));
+        f.render_widget(Paragraph::new(lines).block(block), area);
+        return;
+    };
     lines.push(Line::from(Span::styled(
         "─".repeat(w),
         Style::new().fg(SURFACE),
@@ -703,13 +910,13 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     let body = match &app.preview_cache {
         Some((k, body)) if *k == key => body.clone(),
         _ => {
-            let body = if p.body.trim().is_empty() {
+            let body = if text.trim().is_empty() {
                 vec![Line::from(Span::styled(
                     "No description provided.",
                     Style::new().fg(OVERLAY).italic(),
                 ))]
             } else {
-                markdown::render(&p.body, width)
+                markdown::render(&text, width)
             };
             app.preview_cache = Some((key, body.clone()));
             body
@@ -818,10 +1025,11 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
             ("?", "help"),
             ("q", "quit"),
         ],
-        (_, Tab::Issues) => &[
+        (_, Tab::Issues | Tab::Runs) => &[
             ("j/k", "move"),
             ("space", "select"),
             ("o", "open"),
+            ("s", "state"),
             ("/", "filter"),
             ("r", "refresh"),
             ("?", "help"),
@@ -970,7 +1178,7 @@ fn draw_help(f: &mut Frame, kind: Kind) {
         ("j / k  ↓ / ↑", "Move selection"),
         ("g / G", "Jump to top / bottom"),
         ("PgUp / PgDn", "Move 10 rows"),
-        ("tab  h / l  1 / 2", "Switch tab"),
+        ("tab  h / l  1-3", "Switch tab"),
         ("space", "Select row for a bulk action"),
         ("a", "Select / deselect all visible rows"),
         ("o", "Open in browser"),
@@ -978,7 +1186,7 @@ fn draw_help(f: &mut Frame, kind: Kind) {
         ("u", rebase.as_str()),
         ("b", checkout.as_str()),
         ("/", "Filter by title, author, label, #"),
-        ("s", "Cycle state filter (open/closed/…)"),
+        ("s", "Cycle state filter (open/failed/…)"),
         ("enter / p", "Toggle preview pane"),
         ("J / K", "Scroll preview"),
         ("r / R", "Refresh tab / everything"),
@@ -1359,6 +1567,116 @@ mod tests {
 
         let mut app = fixtures::empty_app(Kind::GitLab);
         assert!(render(&mut app, 120, 30).contains("No merge requests"));
+    }
+
+    #[test]
+    fn ci_tab_on_github() {
+        let mut app = fixtures::app();
+        app.runs[1].status = RunStatus::Running;
+        app.runs[1].started_at = Some(ts(Duration::seconds(125)));
+        // the running one, wide enough for every column
+        press(&mut app, "3j");
+        let out = render(&mut app, 260, 30);
+        for want in [
+            "Actions",
+            " Workflow ",
+            "#2001",
+            "Nightly build",
+            "✓ success",
+            "● running",
+            "Publish",
+            "Event",
+            "dave",
+            "2m0", // took so far, from the preview and the table
+            "o shows the details in the browser",
+            "s  state",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        assert!(!out.contains("Source"), "{out}");
+
+        // narrow: no branch, actor or timing columns
+        let out = render(&mut app, 90, 30);
+        let header = out.lines().find(|l| l.contains("Workflow")).unwrap();
+        assert!(
+            !header.contains("Branch") && !header.contains("Took"),
+            "{header}"
+        );
+    }
+
+    #[test]
+    fn ci_tab_on_gitlab() {
+        let mut app = fixtures::app_on(Kind::GitLab);
+        app.runs[0].event = "merge_request_event".into();
+        app.runs[0].duration = Some(3725);
+        press(&mut app, "3");
+        let out = render(&mut app, 200, 30);
+        for want in [
+            "Pipelines",
+            " Source ",
+            "merge request",
+            "1h02m",
+            " Ref ",
+            "Took",
+        ] {
+            assert!(out.contains(want), "missing {want:?} in\n{out}");
+        }
+        let header = out.lines().find(|l| l.contains("Source")).unwrap();
+        assert!(
+            !header.contains("Workflow") && !header.contains("Event"),
+            "{header}"
+        );
+
+        let mut app = fixtures::empty_app(Kind::GitLab);
+        press(&mut app, "3");
+        assert!(render(&mut app, 120, 30).contains("No pipelines"));
+        app.loading_runs = true;
+        assert!(render(&mut app, 120, 30).contains("Loading pipelines…"));
+    }
+
+    #[test]
+    fn run_labels() {
+        let mut run = fixtures::run(1, "t", RunStatus::Queued);
+        assert_eq!(run_took(&run), "", "not started, whatever started_at says");
+        run.status = RunStatus::Success;
+        assert_eq!(
+            run_took(&run),
+            "",
+            "finished, but GitHub doesn't say how long it took"
+        );
+        run.duration = Some(59);
+        assert_eq!(run_took(&run), "59s");
+        run.duration = Some(61);
+        assert_eq!(run_took(&run), "1m01s");
+        assert_eq!(event_name("workflow_dispatch"), "workflow dispatch");
+        assert_eq!(event_name("merge_request_event"), "merge request");
+        for s in [
+            RunStatus::Queued,
+            RunStatus::Running,
+            RunStatus::Waiting,
+            RunStatus::Success,
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+            RunStatus::Skipped,
+        ] {
+            let label = run_state(s).0;
+            assert!(
+                unicode_width::UnicodeWidthStr::width(label) <= 11,
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn tabs_fit_by_dropping_the_icon() {
+        let mut app = fixtures::app_on(Kind::GitLab);
+        let out = render(&mut app, 80, 30);
+        let tabs = out.lines().nth(2).unwrap();
+        assert!(
+            tabs.contains("Pipelines") && tabs.contains(" all "),
+            "{tabs}"
+        );
+        assert!(!out.contains(r"\  V  /"), "{out}");
     }
 
     #[test]

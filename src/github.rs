@@ -3,7 +3,8 @@
 
 use crate::auth::Token;
 use crate::forge::{
-    Author, Checks, Forge, Issue, Kind, Label, MergeMethod, PullRequest, Repo, paginate,
+    Author, Checks, Forge, Issue, Kind, Label, MergeMethod, PullRequest, Repo, Run, RunStatus,
+    paginate, paginate_up_to,
 };
 use anyhow::{Context, Result, anyhow};
 use octocrab::service::middleware::retry::RetryConfig;
@@ -22,6 +23,8 @@ pub struct GitHub {
     /// report that it can't be merged.
     mutations: Octocrab,
     rest: Octocrab,
+    /// REST requests that only read, which are safe to retry.
+    rest_queries: Octocrab,
     owner: String,
     name: String,
 }
@@ -313,6 +316,7 @@ impl GitHub {
             queries: client(graphql, RetryConfig::Simple(3))?,
             mutations: client(graphql, RetryConfig::None)?,
             rest: client(rest, RetryConfig::None)?,
+            rest_queries: client(rest, RetryConfig::Simple(3))?,
             rt,
             owner: owner.into(),
             name: name.into(),
@@ -350,7 +354,105 @@ impl GitHub {
     }
 }
 
+#[derive(Deserialize)]
+struct RunPage {
+    workflow_runs: Vec<RunNode>,
+}
+
+#[derive(Deserialize)]
+struct RunNode {
+    id: u64,
+    run_number: u64,
+    name: Option<String>,
+    display_title: Option<String>,
+    head_branch: Option<String>,
+    event: String,
+    status: Option<String>,
+    conclusion: Option<String>,
+    html_url: String,
+    actor: Option<Login>,
+    created_at: String,
+    run_started_at: Option<String>,
+}
+
+fn run_status(status: Option<&str>, conclusion: Option<&str>) -> RunStatus {
+    match (status, conclusion) {
+        (Some("completed"), Some("success")) => RunStatus::Success,
+        (Some("completed"), Some("failure" | "timed_out" | "startup_failure")) => RunStatus::Failed,
+        (Some("completed"), Some("cancelled")) => RunStatus::Cancelled,
+        (Some("completed"), Some("action_required")) => RunStatus::Waiting,
+        (Some("completed"), _) => RunStatus::Skipped,
+        (Some("in_progress"), _) => RunStatus::Running,
+        (Some("waiting" | "action_required"), _) => RunStatus::Waiting,
+        _ => RunStatus::Queued,
+    }
+}
+
+impl From<RunNode> for Run {
+    fn from(n: RunNode) -> Self {
+        Run {
+            id: n.id,
+            number: n.run_number,
+            workflow: n.name.unwrap_or_default(),
+            title: n.display_title.unwrap_or_default(),
+            branch: n.head_branch.unwrap_or_default(),
+            event: n.event,
+            status: run_status(n.status.as_deref(), n.conclusion.as_deref()),
+            actor: n.actor.map(author),
+            url: n.html_url,
+            created_at: n.created_at,
+            started_at: n.run_started_at,
+            // The list doesn't say when a run finished: `updated_at` also
+            // moves when, say, code scanning adds results long afterwards.
+            duration: None,
+        }
+    }
+}
+
+const RUNS_PER_PAGE: usize = 100;
+
+impl GitHub {
+    /// Runs with one status (as the API names it), or any.
+    fn runs_with(&self, status: Option<&str>, limit: usize) -> Result<Vec<Run>> {
+        paginate_up_to(limit, |page| {
+            let page: u32 = page.as_deref().unwrap_or("1").parse()?;
+            let mut route = format!(
+                "/repos/{}/{}/actions/runs?per_page={RUNS_PER_PAGE}&page={page}",
+                self.owner, self.name
+            );
+            if let Some(s) = status {
+                route.push_str(&format!("&status={s}"));
+            }
+            let res: RunPage = self
+                .rt
+                .block_on(self.rest_queries.get(route, None::<&()>))
+                .map_err(explain)?;
+            let next = (res.workflow_runs.len() == RUNS_PER_PAGE).then(|| (page + 1).to_string());
+            Ok((res.workflow_runs.into_iter().map(Run::from).collect(), next))
+        })
+    }
+}
+
 impl Forge for GitHub {
+    fn list_runs(&self, state: &str) -> Result<Vec<Run>> {
+        let statuses: &[&str] = match state {
+            "failed" => &["failure"],
+            "success" => &["success"],
+            // `in_progress` on its own leaves out runs that haven't started.
+            "running" => &["in_progress", "queued", "waiting"],
+            _ => return self.runs_with(None, crate::forge::LIMIT),
+        };
+        let mut runs = vec![];
+        for s in statuses {
+            runs.extend(self.runs_with(Some(s), crate::forge::LIMIT)?);
+        }
+        // Newest first; ids only go up.
+        runs.sort_by_key(|r| std::cmp::Reverse(r.id));
+        runs.dedup_by_key(|r| r.id);
+        runs.truncate(crate::forge::LIMIT);
+        Ok(runs)
+    }
+
     fn list_prs(&self, state: &str) -> Result<Vec<PullRequest>> {
         let states: &[&str] = match state {
             "open" => &["OPEN"],
@@ -559,6 +661,88 @@ mod tests {
         assert_eq!(server.requests().len(), 1);
         gh.send(&gh.mutations, REBASE, json!({})).unwrap_err();
         assert_eq!(server.requests().len(), 2);
+    }
+
+    fn run(id: u64, status: &str, conclusion: Option<&str>) -> Value {
+        json!({
+            "id": id, "run_number": id.saturating_sub(100), "name": "CI", "display_title": "Fix it",
+            "head_branch": "main", "event": "push", "status": status, "conclusion": conclusion,
+            "html_url": format!("https://github.com/o/r/actions/runs/{id}"),
+            "actor": {"login": "alice"}, "created_at": "2026-01-01T00:00:00Z",
+            "run_started_at": "2026-01-01T00:00:01Z", "updated_at": "2026-01-01T00:05:00Z",
+        })
+    }
+
+    #[test]
+    fn lists_runs() {
+        let full: Vec<Value> = (0..100)
+            .map(|i| run(1000 - i, "completed", Some("success")))
+            .collect();
+        let server = Server::start(vec![
+            (200, json!({"total_count": 101, "workflow_runs": full})),
+            (
+                200,
+                json!({"total_count": 101, "workflow_runs": [run(500, "completed", Some("failure"))]}),
+            ),
+        ]);
+        let runs = connect(&server).list_runs("all").unwrap();
+        assert_eq!(runs.len(), 101);
+        let r = &runs[0];
+        assert_eq!((r.id, r.number, r.status), (1000, 900, RunStatus::Success));
+        assert_eq!((r.workflow.as_str(), r.branch.as_str()), ("CI", "main"));
+        assert_eq!(author_login(&r.actor), "alice");
+        assert_eq!(runs[100].status, RunStatus::Failed);
+        let reqs = server.requests();
+        assert_eq!(
+            reqs[0].line,
+            "GET /repos/o/r/actions/runs?per_page=100&page=1"
+        );
+        assert_eq!(
+            reqs[1].line,
+            "GET /repos/o/r/actions/runs?per_page=100&page=2"
+        );
+    }
+
+    #[test]
+    fn running_runs_include_queued_ones() {
+        let page = |runs: Vec<Value>| (200, json!({"workflow_runs": runs}));
+        let server = Server::start(vec![
+            page(vec![run(5, "in_progress", None)]),
+            page(vec![run(7, "queued", None), run(3, "queued", None)]),
+            page(vec![run(6, "waiting", None)]),
+        ]);
+        let runs = connect(&server).list_runs("running").unwrap();
+        assert_eq!(runs.iter().map(|r| r.id).collect::<Vec<_>>(), [7, 6, 5, 3]);
+        let statuses: Vec<_> = server
+            .requests()
+            .iter()
+            .map(|r| r.line.rsplit('=').next().unwrap().to_string())
+            .collect();
+        assert_eq!(statuses, ["in_progress", "queued", "waiting"]);
+    }
+
+    #[test]
+    fn maps_run_statuses() {
+        use RunStatus::*;
+        for (status, conclusion, want) in [
+            ("completed", Some("success"), Success),
+            ("completed", Some("failure"), Failed),
+            ("completed", Some("timed_out"), Failed),
+            ("completed", Some("cancelled"), Cancelled),
+            ("completed", Some("skipped"), Skipped),
+            ("completed", Some("neutral"), Skipped),
+            ("completed", Some("action_required"), Waiting),
+            ("in_progress", None, Running),
+            ("waiting", None, Waiting),
+            ("queued", None, Queued),
+            ("requested", None, Queued),
+        ] {
+            assert_eq!(
+                run_status(Some(status), conclusion),
+                want,
+                "{status} {conclusion:?}"
+            );
+        }
     }
 
     #[test]

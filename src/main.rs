@@ -87,6 +87,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
             }
         } else {
             app.tick = app.tick.wrapping_add(1);
+            app.on_tick();
         }
     }
     Ok(())

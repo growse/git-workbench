@@ -2,7 +2,9 @@
 //! API leaves pipelines, approvals and diff sizes out of its lists.
 
 use crate::auth::Token;
-use crate::forge::{Author, Checks, Forge, Issue, Label, MergeMethod, PullRequest, Repo, paginate};
+use crate::forge::{
+    Author, Checks, Forge, Issue, Label, MergeMethod, PullRequest, Repo, Run, RunStatus, paginate,
+};
 use ::gitlab::api::projects::merge_requests::{
     MergeMergeRequest, MergeRequest, RebaseMergeRequest,
 };
@@ -53,6 +55,19 @@ const MRS: &str =
         conflicts @include(if: $open)
         detailedMergeStatus @include(if: $open)
         headPipeline @include(if: $open) { status }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}";
+
+const PIPELINES: &str = "query items($path: ID!, $after: String, $status: PipelineStatusEnum) {
+  project(fullPath: $path) {
+    items: pipelines(first: 100, after: $after, status: $status) {
+      nodes {
+        id iid name status ref source createdAt startedAt duration path
+        user { username }
+        commit { title }
       }
       pageInfo { hasNextPage endCursor }
     }
@@ -445,7 +460,105 @@ impl GitLab {
     }
 }
 
+#[derive(Deserialize)]
+struct CommitTitle {
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PipelineNode {
+    id: String,
+    iid: String,
+    name: Option<String>,
+    status: String,
+    #[serde(rename = "ref")]
+    git_ref: Option<String>,
+    source: Option<String>,
+    created_at: String,
+    started_at: Option<String>,
+    duration: Option<u64>,
+    path: Option<String>,
+    user: Option<User>,
+    commit: Option<CommitTitle>,
+}
+
+fn pipeline_status(s: &str) -> RunStatus {
+    match s {
+        "SUCCESS" => RunStatus::Success,
+        "FAILED" => RunStatus::Failed,
+        "CANCELED" => RunStatus::Cancelled,
+        "SKIPPED" => RunStatus::Skipped,
+        "MANUAL" => RunStatus::Waiting,
+        "RUNNING" | "CANCELING" => RunStatus::Running,
+        // CREATED, PENDING, PREPARING, SCHEDULED, WAITING_FOR_RESOURCE, …
+        _ => RunStatus::Queued,
+    }
+}
+
+/// Turn a pipeline's ref into something short: MR pipelines run on
+/// `refs/merge-requests/12/head` (or `/merge`), which is better put as `!12`.
+fn short_ref(r: &str) -> String {
+    if let Some(rest) = r.strip_prefix("refs/merge-requests/")
+        && let Some((n, _)) = rest.split_once('/')
+    {
+        return format!("!{n}");
+    }
+    r.strip_prefix("refs/heads/").unwrap_or(r).to_string()
+}
+
+impl GitLab {
+    fn run(&self, n: PipelineNode) -> Result<Run> {
+        let id = n.id.rsplit('/').next().unwrap_or_default();
+        Ok(Run {
+            id: id.parse().context("bad pipeline id")?,
+            number: n.iid.parse().context("bad pipeline number")?,
+            workflow: String::new(),
+            // A pipeline only has a name if its config gives it one.
+            title: n
+                .name
+                .filter(|s| !s.is_empty())
+                .or(n.commit.and_then(|c| c.title))
+                .unwrap_or_default(),
+            branch: n.git_ref.as_deref().map(short_ref).unwrap_or_default(),
+            event: n.source.unwrap_or_default(),
+            status: pipeline_status(&n.status),
+            actor: n.user.map(author),
+            url: n
+                .path
+                .map(|p| format!("https://{}{p}", self.host))
+                .unwrap_or_default(),
+            created_at: n.created_at,
+            started_at: n.started_at,
+            duration: n.duration,
+        })
+    }
+}
+
 impl Forge for GitLab {
+    fn list_runs(&self, state: &str) -> Result<Vec<Run>> {
+        let statuses: &[Option<&str>] = match state {
+            "failed" => &[Some("FAILED")],
+            "success" => &[Some("SUCCESS")],
+            // Everything that hasn't finished yet.
+            "running" => &[
+                Some("RUNNING"),
+                Some("PENDING"),
+                Some("CREATED"),
+                Some("MANUAL"),
+            ],
+            _ => &[None],
+        };
+        let mut runs = vec![];
+        for s in statuses {
+            runs.extend(self.list(PIPELINES, json!({"status": s}), |n| self.run(n))?);
+        }
+        // Newest first; ids only go up.
+        runs.sort_by_key(|r| std::cmp::Reverse(r.id));
+        runs.truncate(crate::forge::LIMIT);
+        Ok(runs)
+    }
+
     fn list_prs(&self, state: &str) -> Result<Vec<PullRequest>> {
         let gitlab_state = if state == "open" { "opened" } else { state };
         self.list(
@@ -674,6 +787,101 @@ mod tests {
                 .to_lowercase()
                 .contains("private-token: t0k")
         );
+    }
+
+    fn pipeline(id: u64, status: &str, extra: Value) -> Value {
+        let mut v = json!({
+            "id": format!("gid://gitlab/Ci::Pipeline/{id}"), "iid": (id - 1).to_string(),
+            "name": null, "status": status, "ref": "refs/merge-requests/12/merge",
+            "source": "merge_request_event", "createdAt": "2026-01-01T00:00:00Z",
+            "startedAt": "2026-01-01T00:00:02Z", "duration": 311,
+            "path": format!("/g/s/r/-/pipelines/{id}"),
+            "user": {"username": "alice"}, "commit": {"title": "Fix it"},
+        });
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn lists_pipelines() {
+        let server = Server::start(vec![page(
+            vec![
+                pipeline(900, "FAILED", json!({})),
+                pipeline(
+                    800,
+                    "RUNNING",
+                    json!({"name": "Nightly", "ref": "main", "duration": null}),
+                ),
+            ],
+            None,
+        )]);
+        let gl = connect(&server, None);
+        let runs = gl.list_runs("all").unwrap();
+        let r = &runs[0];
+        assert_eq!((r.id, r.number, r.status), (900, 899, RunStatus::Failed));
+        assert_eq!((r.title.as_str(), r.branch.as_str()), ("Fix it", "!12"));
+        assert_eq!(r.event, "merge_request_event");
+        assert_eq!(r.duration, Some(311));
+        assert!(r.url.ends_with("/g/s/r/-/pipelines/900"), "{}", r.url);
+        assert_eq!(author_login(&r.actor), "alice");
+        let r = &runs[1];
+        assert_eq!((r.title.as_str(), r.branch.as_str()), ("Nightly", "main"));
+        assert_eq!((r.status, r.duration), (RunStatus::Running, None));
+        let vars = server.requests()[0].json()["variables"].clone();
+        assert_eq!(
+            vars,
+            json!({"path": "g/s/r", "after": null, "status": null})
+        );
+    }
+
+    #[test]
+    fn running_pipelines_include_pending_ones() {
+        let server = Server::start(vec![
+            page(vec![pipeline(5, "RUNNING", json!({}))], None),
+            page(vec![pipeline(7, "PENDING", json!({}))], None),
+            page(vec![], None),
+            page(vec![pipeline(6, "MANUAL", json!({}))], None),
+        ]);
+        let runs = connect(&server, None).list_runs("running").unwrap();
+        assert_eq!(runs.iter().map(|r| r.id).collect::<Vec<_>>(), [7, 6, 5]);
+        let statuses: Vec<_> = server
+            .requests()
+            .iter()
+            .map(|r| r.json()["variables"]["status"].clone())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                json!("RUNNING"),
+                json!("PENDING"),
+                json!("CREATED"),
+                json!("MANUAL")
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_pipeline_statuses_and_refs() {
+        use RunStatus::*;
+        for (s, want) in [
+            ("SUCCESS", Success),
+            ("FAILED", Failed),
+            ("CANCELED", Cancelled),
+            ("SKIPPED", Skipped),
+            ("MANUAL", Waiting),
+            ("RUNNING", Running),
+            ("CANCELING", Running),
+            ("PENDING", Queued),
+            ("WAITING_FOR_RESOURCE", Queued),
+        ] {
+            assert_eq!(pipeline_status(s), want, "{s}");
+        }
+        assert_eq!(short_ref("refs/merge-requests/4847/head"), "!4847");
+        assert_eq!(short_ref("refs/heads/feature"), "feature");
+        assert_eq!(short_ref("v1.2.3"), "v1.2.3");
+        assert_eq!(short_ref("refs/workloads/abc"), "refs/workloads/abc");
     }
 
     #[test]

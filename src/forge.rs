@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 /// How many PRs or issues are loaded at most.
-const LIMIT: usize = 200;
+pub const LIMIT: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -29,6 +29,22 @@ impl Kind {
         match self {
             Kind::GitHub => "pull request",
             Kind::GitLab => "merge request",
+        }
+    }
+
+    /// What the CI tab is called.
+    pub fn runs_heading(self) -> &'static str {
+        match self {
+            Kind::GitHub => "Actions",
+            Kind::GitLab => "Pipelines",
+        }
+    }
+
+    /// What one row of the CI tab is.
+    pub fn run_noun(self) -> &'static str {
+        match self {
+            Kind::GitHub => "workflow run",
+            Kind::GitLab => "pipeline",
         }
     }
 
@@ -129,6 +145,50 @@ pub struct Issue {
     pub body: String,
 }
 
+/// Where a CI run has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Queued,
+    Running,
+    /// For someone to approve it or start a manual job.
+    Waiting,
+    Success,
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+impl RunStatus {
+    /// Still going, so worth checking on again.
+    pub fn active(self) -> bool {
+        matches!(
+            self,
+            RunStatus::Queued | RunStatus::Running | RunStatus::Waiting
+        )
+    }
+}
+
+/// A GitHub Actions workflow run or a GitLab pipeline.
+#[derive(Debug, Clone)]
+pub struct Run {
+    /// Unique in the repo, unlike `number` on GitHub, which counts per workflow.
+    pub id: u64,
+    pub number: u64,
+    /// The workflow's name. Empty on GitLab, which has no such thing.
+    pub workflow: String,
+    pub title: String,
+    pub branch: String,
+    /// What started it, e.g. `push` or `schedule`.
+    pub event: String,
+    pub status: RunStatus,
+    pub actor: Option<Author>,
+    pub url: String,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    /// How long it took in seconds, once it's finished, if known.
+    pub duration: Option<u64>,
+}
+
 pub fn author_login(a: &Option<Author>) -> &str {
     a.as_ref().map(|a| a.login.as_str()).unwrap_or("ghost")
 }
@@ -163,6 +223,8 @@ impl MergeMethod {
 pub trait Forge: Send + Sync {
     fn list_prs(&self, state: &str) -> Result<Vec<PullRequest>>;
     fn list_issues(&self, state: &str) -> Result<Vec<Issue>>;
+    /// `state` is one of `all`, `running` (or waiting to), `failed` or `success`.
+    fn list_runs(&self, state: &str) -> Result<Vec<Run>>;
     fn merge_pr(&self, number: u64, method: MergeMethod) -> Result<()>;
     /// Bring a PR's branch up to date by rebasing it onto its base branch.
     fn rebase_pr(&self, number: u64) -> Result<()>;
@@ -180,6 +242,13 @@ pub fn connect(repo: &Repo) -> Result<Arc<dyn Forge>> {
 /// Follow cursors until there are no more pages or enough items. `fetch`
 /// returns a page and the cursor of the next one.
 pub fn paginate<T>(
+    fetch: impl FnMut(Option<String>) -> Result<(Vec<T>, Option<String>)>,
+) -> Result<Vec<T>> {
+    paginate_up_to(LIMIT, fetch)
+}
+
+pub fn paginate_up_to<T>(
+    limit: usize,
     mut fetch: impl FnMut(Option<String>) -> Result<(Vec<T>, Option<String>)>,
 ) -> Result<Vec<T>> {
     let mut items = vec![];
@@ -187,8 +256,8 @@ pub fn paginate<T>(
     loop {
         let (page, next) = fetch(after)?;
         items.extend(page);
-        if next.is_none() || items.len() >= LIMIT {
-            items.truncate(LIMIT);
+        if next.is_none() || items.len() >= limit {
+            items.truncate(limit);
             return Ok(items);
         }
         after = next;

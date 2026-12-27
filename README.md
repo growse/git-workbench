@@ -12,7 +12,9 @@ A terminal UI for browsing the pull requests (or merge requests) and issues of t
 
 - Supports GitHub and GitLab, including self-hosted instances, and detects which one you're using. On GitLab you get MRs, `!123` and a different icon; below, "PR" means either.
 - Works out the repo from your git remotes (`upstream`, then `origin`, then any other GitHub or GitLab remote), or takes `-R owner/repo`.
-- Separate tabs for PRs and issues. PRs show state, CI result, review decision, diff size and whether there are merge conflicts.
+- Separate tabs for PRs, issues and CI: GitHub Actions runs, or GitLab pipelines.
+  The CI tab reloads itself every 15 seconds while something on it is still running.
+- PRs show state, CI result, review decision, diff size and whether there are merge conflicts.
 - A preview pane with the selected item's details and its description rendered from markdown, including tables, code blocks, task lists and GitHub alerts. HTML comments left over from PR templates are hidden.
 - Merge with `m`, choosing merge, squash or (on GitHub) rebase. It warns you first if the PR is a draft, has conflicts or has failing checks.
 - Rebase a PR's branch onto its base with `u`.
@@ -78,7 +80,7 @@ git-workbench -R gitlab.com/group/subgroup/repo
 | `j` / `k`, `↓` / `↑`       | Move selection                                 |
 | `g` / `G`                  | Jump to top / bottom                           |
 | `PgUp` / `PgDn`            | Move 10 rows                                   |
-| `Tab`, `h` / `l`, `1` / `2` | Switch between PRs and issues                 |
+| `Tab`, `h` / `l`, `1`–`3`  | Switch between PRs, issues and CI             |
 | `space`                    | Select / deselect the row and move down        |
 | `a`                        | Select / deselect all visible rows             |
 | `o`                        | Open in browser                                |
@@ -86,7 +88,7 @@ git-workbench -R gitlab.com/group/subgroup/repo
 | `u`                        | Rebase PR branch onto its base (then `u` to confirm) |
 | `b`                        | Check out the PR's branch locally and quit     |
 | `/`                        | Filter by title, author, label or `#number`    |
-| `s`                        | Cycle state filter (open / merged / closed / all) |
+| `s`                        | Cycle state filter (open / merged / closed / all; for CI, all / running / failed / success) |
 | `Enter` / `p`              | Toggle the preview pane                        |
 | `J` / `K`                  | Scroll the preview                             |
 | `r` / `R`                  | Refresh current tab / everything               |

@@ -2,9 +2,10 @@
 //! and report back over a channel so the UI never blocks.
 
 use crate::forge::{
-    Checks, Forge, Issue, Kind, Label, MergeMethod, PullRequest, Repo, author_login,
+    Checks, Forge, Issue, Kind, Label, MergeMethod, PullRequest, Repo, Run, author_login,
 };
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::TableState;
@@ -12,12 +13,30 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Prs,
     Issues,
+    /// GitHub Actions runs or GitLab pipelines.
+    Runs,
+}
+
+impl Tab {
+    const ALL: [Tab; 3] = [Tab::Prs, Tab::Issues, Tab::Runs];
+
+    fn index(self) -> usize {
+        Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
+    }
+
+    fn next(self) -> Tab {
+        Tab::ALL[(self.index() + 1) % Tab::ALL.len()]
+    }
+
+    fn prev(self) -> Tab {
+        Tab::ALL[(self.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]
+    }
 }
 
 /// Something done to one or more PRs that needs confirming first.
@@ -43,6 +62,7 @@ pub enum Msg {
     /// Responses carry the request generation so stale ones can be dropped.
     Prs(u64, Result<Vec<PullRequest>>),
     Issues(u64, Result<Vec<Issue>>),
+    Runs(u64, Result<Vec<Run>>),
     Merged(u64, MergeMethod, Result<()>),
     Rebased(u64, Result<()>),
 }
@@ -113,6 +133,20 @@ impl InFlight {
 
 pub const PR_STATES: &[&str] = &["open", "merged", "closed", "all"];
 pub const ISSUE_STATES: &[&str] = &["open", "closed", "all"];
+pub const RUN_STATES: &[&str] = &["all", "running", "failed", "success"];
+
+/// How often to reload the CI tab while something on it is still going.
+const RUN_REFRESH: Duration = Duration::from_secs(15);
+
+/// Runs older than this that still say they're going are probably stuck
+/// (GitHub never clears some queued ones), so aren't worth reloading for.
+const STUCK_AFTER_HOURS: i64 = 24;
+
+fn recently_active(run: &Run) -> bool {
+    run.status.active()
+        && DateTime::parse_from_rfc3339(&run.created_at)
+            .is_ok_and(|t| (Utc::now() - t.with_timezone(&Utc)).num_hours() < STUCK_AFTER_HOURS)
+}
 
 pub struct Status {
     pub text: String,
@@ -127,17 +161,24 @@ pub struct App {
     pub mode: Mode,
     pub prs: Vec<PullRequest>,
     pub issues: Vec<Issue>,
+    pub runs: Vec<Run>,
     pub pr_table: TableState,
     pub issue_table: TableState,
+    pub run_table: TableState,
     pub pr_state: usize,
     pub issue_state: usize,
+    pub run_state: usize,
     pub filter: String,
     pub show_detail: bool,
     pub detail_scroll: u16,
     pub loading_prs: bool,
     pub loading_issues: bool,
+    pub loading_runs: bool,
     pr_gen: u64,
     issue_gen: u64,
+    run_gen: u64,
+    /// When the CI tab last finished loading, for refreshing it automatically.
+    runs_loaded_at: Option<Instant>,
     /// Where the preview pane was last drawn, for routing mouse scrolls.
     pub detail_area: Option<Rect>,
     /// Rendered preview body, keyed by (url, updated_at, width).
@@ -149,6 +190,8 @@ pub struct App {
     /// Rows marked for a bulk action, by number.
     pub marked_prs: BTreeSet<u64>,
     pub marked_issues: BTreeSet<u64>,
+    /// CI runs are marked by id: GitHub numbers them per workflow.
+    pub marked_runs: BTreeSet<u64>,
     pub status: Option<Status>,
     pub tick: usize,
     pub quit: bool,
@@ -165,6 +208,7 @@ impl App {
         let mut app = Self::idle(repo, forge);
         app.refresh_prs();
         app.refresh_issues();
+        app.refresh_runs();
         app
     }
 
@@ -178,23 +222,30 @@ impl App {
             mode: Mode::Normal,
             prs: vec![],
             issues: vec![],
+            runs: vec![],
             pr_table: TableState::default(),
             issue_table: TableState::default(),
+            run_table: TableState::default(),
             pr_state: 0,
             issue_state: 0,
+            run_state: 0,
             filter: String::new(),
             show_detail: true,
             detail_scroll: 0,
             loading_prs: false,
             loading_issues: false,
+            loading_runs: false,
             pr_gen: 0,
             issue_gen: 0,
+            run_gen: 0,
+            runs_loaded_at: None,
             detail_area: None,
             preview_cache: None,
             merging: InFlight::default(),
             rebasing: InFlight::default(),
             marked_prs: BTreeSet::new(),
             marked_issues: BTreeSet::new(),
+            marked_runs: BTreeSet::new(),
             status: None,
             tick: 0,
             quit: false,
@@ -235,10 +286,46 @@ impl App {
         });
     }
 
+    fn refresh_runs(&mut self) {
+        self.loading_runs = true;
+        self.run_gen += 1;
+        let (tx, forge, state, generation) = (
+            self.tx.clone(),
+            self.forge.clone(),
+            RUN_STATES[self.run_state],
+            self.run_gen,
+        );
+        thread::spawn(move || {
+            let _ = tx.send(Msg::Runs(generation, forge.list_runs(state)));
+        });
+    }
+
     fn refresh_current(&mut self) {
         match self.tab {
             Tab::Prs => self.refresh_prs(),
             Tab::Issues => self.refresh_issues(),
+            Tab::Runs => self.refresh_runs(),
+        }
+    }
+
+    fn refresh_all(&mut self) {
+        self.refresh_prs();
+        self.refresh_issues();
+        self.refresh_runs();
+    }
+
+    /// Called regularly. Keeps the CI tab up to date while it's on screen and
+    /// something on it is still going.
+    pub fn on_tick(&mut self) {
+        let due = self
+            .runs_loaded_at
+            .is_some_and(|at| at.elapsed() >= RUN_REFRESH);
+        if self.tab == Tab::Runs
+            && due
+            && !self.loading_runs
+            && self.runs.iter().any(recently_active)
+        {
+            self.refresh_runs();
         }
     }
 
@@ -248,6 +335,7 @@ impl App {
         let stale = match &msg {
             Msg::Prs(g, _) => *g != self.pr_gen,
             Msg::Issues(g, _) => *g != self.issue_gen,
+            Msg::Runs(g, _) => *g != self.run_gen,
             Msg::Merged(..) | Msg::Rebased(..) => false,
         };
         if stale {
@@ -279,6 +367,23 @@ impl App {
                         self.clamp_all();
                     }
                     Err(e) => self.set_error(format!("Failed to load issues: {e}")),
+                }
+            }
+            Msg::Runs(_, res) => {
+                self.loading_runs = false;
+                // Even after a failure, so the next try waits a while.
+                self.runs_loaded_at = Some(Instant::now());
+                match res {
+                    Ok(runs) => {
+                        self.marked_runs
+                            .retain(|id| runs.iter().any(|r| r.id == *id));
+                        self.runs = runs;
+                        self.clamp_all();
+                    }
+                    Err(e) => {
+                        let noun = self.repo.kind.run_noun();
+                        self.set_error(format!("Failed to load {noun}s: {e}"))
+                    }
                 }
             }
             Msg::Merged(n, method, res) => {
@@ -332,15 +437,18 @@ impl App {
     // ---------- filtered views ----------
 
     fn matches(&self, number: u64, title: &str, author: &str, labels: &[Label]) -> bool {
+        let labels = labels.iter().map(|l| l.name.as_str());
+        self.matches_any(number, [title, author].into_iter().chain(labels))
+    }
+
+    /// Whether the filter is a prefix of the number, or in any of `fields`.
+    fn matches_any<'a>(&self, number: u64, mut fields: impl Iterator<Item = &'a str>) -> bool {
         if self.filter.is_empty() {
             return true;
         }
         let f = self.filter.to_lowercase();
         let f = f.trim_start_matches(['#', '!']);
-        number.to_string().starts_with(f)
-            || title.to_lowercase().contains(f)
-            || author.to_lowercase().contains(f)
-            || labels.iter().any(|l| l.name.to_lowercase().contains(f))
+        number.to_string().starts_with(f) || fields.any(|s| s.to_lowercase().contains(f))
     }
 
     pub fn visible_prs(&self) -> Vec<&PullRequest> {
@@ -355,6 +463,39 @@ impl App {
             .iter()
             .filter(|i| self.matches(i.number, &i.title, author_login(&i.author), &i.labels))
             .collect()
+    }
+
+    pub fn visible_runs(&self) -> Vec<&Run> {
+        self.runs
+            .iter()
+            .filter(|r| {
+                let fields = [
+                    r.title.as_str(),
+                    &r.workflow,
+                    &r.branch,
+                    &r.event,
+                    author_login(&r.actor),
+                ];
+                self.matches_any(r.number, fields.into_iter())
+            })
+            .collect()
+    }
+
+    pub fn selected_run(&self) -> Option<&Run> {
+        self.run_table
+            .selected()
+            .and_then(|i| self.visible_runs().get(i).copied())
+    }
+
+    pub fn run_targets(&self) -> Vec<&Run> {
+        if self.marked_runs.is_empty() {
+            self.selected_run().into_iter().collect()
+        } else {
+            self.runs
+                .iter()
+                .filter(|r| self.marked_runs.contains(&r.id))
+                .collect()
+        }
     }
 
     pub fn selected_pr(&self) -> Option<&PullRequest> {
@@ -397,6 +538,7 @@ impl App {
         match self.tab {
             Tab::Prs => &mut self.marked_prs,
             Tab::Issues => &mut self.marked_issues,
+            Tab::Runs => &mut self.marked_runs,
         }
     }
 
@@ -404,6 +546,7 @@ impl App {
         let n = match self.tab {
             Tab::Prs => self.selected_pr().map(|p| p.number),
             Tab::Issues => self.selected_issue().map(|i| i.number),
+            Tab::Runs => self.selected_run().map(|r| r.id),
         };
         if let Some(n) = n {
             let marks = self.marks();
@@ -419,6 +562,7 @@ impl App {
         let visible: Vec<u64> = match self.tab {
             Tab::Prs => self.visible_prs().iter().map(|p| p.number).collect(),
             Tab::Issues => self.visible_issues().iter().map(|i| i.number).collect(),
+            Tab::Runs => self.visible_runs().iter().map(|r| r.id).collect(),
         };
         let marks = self.marks();
         if visible.iter().all(|n| marks.contains(n)) {
@@ -439,6 +583,10 @@ impl App {
             Tab::Issues => {
                 let n = self.visible_issues().len();
                 (&mut self.issue_table, n)
+            }
+            Tab::Runs => {
+                let n = self.visible_runs().len();
+                (&mut self.run_table, n)
             }
         }
     }
@@ -484,9 +632,14 @@ impl App {
     }
 
     fn clamp_all(&mut self) {
-        let (p, i) = (self.visible_prs().len(), self.visible_issues().len());
+        let (p, i, r) = (
+            self.visible_prs().len(),
+            self.visible_issues().len(),
+            self.visible_runs().len(),
+        );
         clamp(&mut self.pr_table, p);
         clamp(&mut self.issue_table, i);
+        clamp(&mut self.run_table, r);
     }
 
     // ---------- actions ----------
@@ -495,6 +648,7 @@ impl App {
         let urls: Vec<String> = match self.tab {
             Tab::Prs => self.pr_targets().iter().map(|p| p.url.clone()).collect(),
             Tab::Issues => self.issue_targets().iter().map(|i| i.url.clone()).collect(),
+            Tab::Runs => self.run_targets().iter().map(|r| r.url.clone()).collect(),
         };
         for url in &urls {
             if let Err(e) = open::that_detached(url) {
@@ -657,6 +811,12 @@ impl App {
                 self.issue_table.select(None);
                 self.refresh_issues();
             }
+            Tab::Runs => {
+                self.run_state = (self.run_state + 1) % RUN_STATES.len();
+                self.runs.clear();
+                self.run_table.select(None);
+                self.refresh_runs();
+            }
         }
     }
 
@@ -691,6 +851,7 @@ impl App {
                     self.filter.push(c);
                     self.pr_table.select(Some(0));
                     self.issue_table.select(Some(0));
+                    self.run_table.select(Some(0));
                     self.clamp_all();
                 }
                 _ => {}
@@ -735,17 +896,13 @@ impl App {
             }
             KeyCode::Esc => self.request_plain_quit(),
             KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Tab
-            | KeyCode::BackTab
-            | KeyCode::Char('h' | 'l')
-            | KeyCode::Left
-            | KeyCode::Right => self.switch_tab(if self.tab == Tab::Prs {
-                Tab::Issues
-            } else {
-                Tab::Prs
-            }),
+            KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => self.switch_tab(self.tab.next()),
+            KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Left => {
+                self.switch_tab(self.tab.prev())
+            }
             KeyCode::Char('1') => self.switch_tab(Tab::Prs),
             KeyCode::Char('2') => self.switch_tab(Tab::Issues),
+            KeyCode::Char('3') => self.switch_tab(Tab::Runs),
             KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
             KeyCode::PageDown => self.move_by(10),
@@ -762,10 +919,7 @@ impl App {
             KeyCode::Char('/') => self.mode = Mode::Filter,
             KeyCode::Char('s') => self.cycle_state(),
             KeyCode::Char('r') => self.refresh_current(),
-            KeyCode::Char('R') => {
-                self.refresh_prs();
-                self.refresh_issues();
-            }
+            KeyCode::Char('R') => self.refresh_all(),
             KeyCode::Char('o') => self.open_selected(),
             KeyCode::Char('m') => self.request(Action::Merge),
             KeyCode::Char('u') => self.request(Action::Rebase),
@@ -789,7 +943,7 @@ fn clamp(state: &mut TableState, len: usize) {
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
-    use crate::forge::Author;
+    use crate::forge::{Author, RunStatus};
     use anyhow::bail;
 
     /// A code host where nothing works.
@@ -800,6 +954,9 @@ pub(crate) mod fixtures {
             bail!("offline")
         }
         fn list_issues(&self, _: &str) -> Result<Vec<Issue>> {
+            bail!("offline")
+        }
+        fn list_runs(&self, _: &str) -> Result<Vec<Run>> {
             bail!("offline")
         }
         fn merge_pr(&self, _: u64, _: MergeMethod) -> Result<()> {
@@ -880,7 +1037,27 @@ pub(crate) mod fixtures {
         }
     }
 
-    /// An app with three PRs and two issues loaded, nothing in flight.
+    pub fn run(id: u64, title: &str, status: RunStatus) -> Run {
+        Run {
+            id,
+            number: id.saturating_sub(1000),
+            workflow: "CI".into(),
+            title: title.into(),
+            branch: "main".into(),
+            event: "push".into(),
+            status,
+            actor: Some(Author {
+                login: "dave".into(),
+            }),
+            url: format!("https://github.com/o/r/actions/runs/{id}"),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            started_at: Some("2026-01-01T00:00:05Z".into()),
+            duration: None,
+        }
+    }
+
+    /// An app with three PRs, two issues and two CI runs loaded, nothing in
+    /// flight.
     pub fn app() -> App {
         app_on(Kind::GitHub)
     }
@@ -903,6 +1080,16 @@ pub(crate) mod fixtures {
             0,
             Ok(vec![issue(201, "Crash on start"), issue(202, "Typo")]),
         ));
+        let mut release = run(3002, "Release v1", RunStatus::Failed);
+        release.workflow = "Publish".into();
+        release.branch = "v1".into();
+        app.handle_msg(Msg::Runs(
+            0,
+            Ok(vec![
+                run(3001, "Nightly build", RunStatus::Success),
+                release,
+            ]),
+        ));
         app
     }
 }
@@ -911,6 +1098,7 @@ pub(crate) mod fixtures {
 mod tests {
     use super::fixtures::*;
     use super::*;
+    use crate::forge::RunStatus;
     use anyhow::anyhow;
     use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
 
@@ -1033,6 +1221,7 @@ mod tests {
         match app.tab {
             Tab::Prs => app.marked_prs.iter().copied().collect(),
             Tab::Issues => app.marked_issues.iter().copied().collect(),
+            Tab::Runs => app.marked_runs.iter().copied().collect(),
         }
     }
 
@@ -1249,6 +1438,78 @@ mod tests {
     }
 
     #[test]
+    fn ci_tab() {
+        let mut app = app();
+        press(&mut app, "3");
+        assert_eq!(app.tab, Tab::Runs);
+        assert_eq!(app.selected_run().unwrap().id, 3001);
+
+        // filtered by workflow, branch and run number as well
+        for (f, want) in [("publish", 3002), ("v1", 3002), ("#2001", 3001)] {
+            app.filter = f.into();
+            assert_eq!(
+                app.visible_runs().iter().map(|r| r.id).collect::<Vec<_>>(),
+                [want],
+                "{f}"
+            );
+        }
+        app.filter.clear();
+
+        // marked by id
+        press(&mut app, " ");
+        assert_eq!(app.marked_runs.iter().copied().collect::<Vec<_>>(), [3001]);
+        assert_eq!(app.run_targets().len(), 1);
+
+        // PR actions don't apply
+        press(&mut app, "m");
+        assert_eq!(
+            app.status.take().unwrap().text,
+            "Merging only applies to pull requests"
+        );
+
+        press(&mut app, "s");
+        assert_eq!(RUN_STATES[app.run_state], "running");
+        assert!(app.loading_runs && app.runs.is_empty());
+
+        app.handle_msg(Msg::Runs(app.run_gen, Err(anyhow!("nope"))));
+        assert_eq!(
+            app.status.take().unwrap().text,
+            "Failed to load workflow runs: nope"
+        );
+        let mut app = app_on(Kind::GitLab);
+        app.handle_msg(Msg::Runs(0, Err(anyhow!("nope"))));
+        assert_eq!(app.status.unwrap().text, "Failed to load pipelines: nope");
+    }
+
+    #[test]
+    fn ci_tab_refreshes_while_something_is_running() {
+        let mut app = app();
+        let long_ago = || Some(Instant::now() - RUN_REFRESH);
+        app.runs_loaded_at = long_ago();
+        app.on_tick();
+        assert!(!app.loading_runs, "not while on another tab");
+        press(&mut app, "3");
+        app.on_tick();
+        assert!(!app.loading_runs, "nothing on it is still going");
+
+        app.runs[0].status = RunStatus::Running;
+        app.runs_loaded_at = long_ago();
+        app.on_tick();
+        assert!(!app.loading_runs, "it's from a year ago, so probably stuck");
+
+        app.runs[0].created_at = Utc::now().to_rfc3339();
+        app.runs_loaded_at = Some(Instant::now());
+        app.on_tick();
+        assert!(!app.loading_runs, "not yet");
+        app.runs_loaded_at = long_ago();
+        app.on_tick();
+        assert!(app.loading_runs);
+        let generation = app.run_gen;
+        app.on_tick();
+        assert_eq!(app.run_gen, generation, "one request at a time");
+    }
+
+    #[test]
     fn tab_switching() {
         let mut app = app();
         for code in [
@@ -1270,6 +1531,18 @@ mod tests {
         assert_eq!(selected_pr(&app), 101, "PR selection untouched");
         press(&mut app, "1");
         assert_eq!(app.tab, Tab::Prs);
+
+        // the arrows go round in both directions
+        let mut seen = vec![];
+        for _ in 0..3 {
+            app.on_key(key(KeyCode::Right));
+            seen.push(app.tab);
+        }
+        assert_eq!(seen, [Tab::Issues, Tab::Runs, Tab::Prs]);
+        app.on_key(key(KeyCode::Left));
+        assert_eq!(app.tab, Tab::Runs);
+        press(&mut app, "h");
+        assert_eq!(app.tab, Tab::Issues);
     }
 
     #[test]
