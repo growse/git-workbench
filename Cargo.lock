@@ -1171,7 +1171,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "gitlab",
- "graphql_client",
+ "graphql_client 0.16.1",
  "keyring",
  "keyring-core",
  "octocrab",
@@ -1200,7 +1200,7 @@ dependencies = [
  "cron",
  "derive_builder",
  "futures-util",
- "graphql_client",
+ "graphql_client 0.14.0",
  "http",
  "http-link",
  "itertools",
@@ -1240,6 +1240,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a50cfdc7f34b7f01909d55c2dcb71d4c13cbcbb4a1605d6c8bd760d654c1144b"
 dependencies = [
  "graphql_query_derive",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "graphql_client"
+version = "0.16.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64a0c5a84e2e0649b41c9c874915dcb57ae2d6caea718cd5fef64329fd0680b4"
+dependencies = [
  "serde",
  "serde_json",
 ]
