@@ -1188,9 +1188,9 @@ dependencies = [
 
 [[package]]
 name = "gitlab"
-version = "0.1906.1"
+version = "0.1907.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be7d6e43687ec3e6f95b2608f70f585096606c6810a8be57146ad90a90593bba"
+checksum = "d876dc49a2c6f1a15f9fd12a522b9889aeaa70ce6f4384d7dde215b1c8f17370"
 dependencies = [
  "async-trait",
  "backtrace",
@@ -3209,7 +3209,7 @@ version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
 dependencies = [
- "heck 0.4.1",
+ "heck 0.5.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -3343,7 +3343,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
